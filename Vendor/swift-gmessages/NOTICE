@@ -1,0 +1,15 @@
+swift-gmessages
+Copyright (C) 2026 Max Weinbach
+
+This project includes a Swift implementation derived from and designed for
+behavioral compatibility with mautrix/gmessages:
+https://github.com/mautrix/gmessages
+
+mautrix/gmessages is Copyright (C) 2020-2026 Tulir Asokan and contributors and
+is licensed under the GNU Affero General Public License, version 3 or later.
+
+swift-gmessages is distributed under the same GNU Affero General Public
+License, version 3 or later. See LICENSE for the complete terms.
+
+Google Messages is a trademark of Google LLC. This project is unofficial and
+is not affiliated with or endorsed by Google.
