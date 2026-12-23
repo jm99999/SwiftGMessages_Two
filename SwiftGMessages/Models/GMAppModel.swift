@@ -615,8 +615,11 @@ final class GMAppModel: ObservableObject {
             return "Pairing was cancelled on the phone."
         case PairingError.pairingTimeout:
             return "Pairing timed out. Try again and tap the emoji on your phone."
-        case GMHTTPError.requestError(_, _, let response) where response.type == 7:
-            return "Google refused this pairing request. It may want an extra browser check that this app doesn't support. (\(response.message))"
+        case let httpError as GMHTTPError where httpError.googleErrorCode == 49:
+            return "Google asked for a security check that this app can't complete. Opening Google Messages on your phone and trying again later sometimes works. (Google code 49)"
+        case let httpError as GMHTTPError where httpError.isPermissionDenied:
+            let code = httpError.googleErrorCode.map(String.init) ?? "none"
+            return "Google didn't allow this account to pair. This can happen with work, school and supervised accounts, so try a personal Google account. (Google code \(code))"
         default:
             return "Pairing failed: \(error.localizedDescription)"
         }

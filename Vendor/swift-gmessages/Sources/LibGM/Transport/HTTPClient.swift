@@ -353,6 +353,29 @@ public enum GMHTTPError: Error, LocalizedError {
     case httpError(statusCode: Int, body: Data?)
     case requestError(statusCode: Int, body: Data?, response: Authentication_ErrorResponse)
 
+    public var isPermissionDenied: Bool {
+        if case .requestError(_, _, let response) = self { return response.type == 7 }
+        return false
+    }
+
+    /// Google's specific error code, or nil if the response didn't include one. 49 means it wants
+    /// proof that the request came from its own web client.
+    ///
+    /// The body looks like `[7, "message", [["type.googleapis.com/...TachyonError", [49]]]]`.
+    public var googleErrorCode: Int? {
+        guard case .requestError(_, let body?, _) = self,
+              let root = try? JSONSerialization.jsonObject(with: body) as? [Any],
+              root.count > 2, let details = root[2] as? [Any] else { return nil }
+        for case let detail as [Any] in details where detail.count > 1 {
+            guard (detail[0] as? String)?.hasSuffix(".TachyonError") == true,
+                  let code = (detail[1] as? [Any])?.first else { continue }
+            // 64-bit numbers may be sent as strings.
+            if let number = code as? Int { return number }
+            if let text = code as? String { return Int(text) }
+        }
+        return nil
+    }
+
     public var errorDescription: String? {
         switch self {
         case .invalidResponse:

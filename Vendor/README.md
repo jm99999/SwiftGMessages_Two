@@ -8,4 +8,5 @@ Local changes:
 - Google account pairing finds phones in both device lists, accepts short key coordinates and
   reports more pairing errors, following mautrix/gmessages.
 - Pairing requests have their own timeouts.
+- Google error codes are exposed, and the protocol version matches current mautrix/gmessages.
 - Cookie deletions are ignored, and the saved session is kept out of device backups.

@@ -123,8 +123,8 @@ public enum GMConstants {
         var config = Authentication_ConfigVersion()
         // These values are from observing the protocol (kept in sync with Go libgm).
         config.year = 2026
-        config.month = 3
-        config.day = 18
+        config.month = 9
+        config.day = 2
         config.v1 = 4
         config.v2 = 6
         return config

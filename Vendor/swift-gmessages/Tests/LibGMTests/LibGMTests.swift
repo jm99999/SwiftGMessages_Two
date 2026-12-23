@@ -55,6 +55,20 @@ final class LibGMTests: XCTestCase {
         XCTAssertEqual(GMClient.gaiaPrimaryDevices(from: response).map(\.regID), ["phone", "legacy"])
     }
 
+    func testGoogleErrorCodeSeparatesSecurityCheckFromAccountRefusal() {
+        func error(_ json: String) -> GMHTTPError {
+            var response = Authentication_ErrorResponse()
+            response.type = 7
+            return .requestError(statusCode: 403, body: Data(json.utf8), response: response)
+        }
+        let type = "type.googleapis.com/google.internal.communications.instantmessaging.v1.TachyonError"
+        XCTAssertEqual(error(#"[7,"denied",[["\#(type)",[49]]]]"#).googleErrorCode, 49)
+        XCTAssertEqual(error(#"[7,"denied",[["\#(type)",["49"]]]]"#).googleErrorCode, 49)
+        XCTAssertEqual(error(#"[7,"denied",[["\#(type)",[1]]]]"#).googleErrorCode, 1)
+        XCTAssertNil(error(#"[7,"denied"]"#).googleErrorCode)
+        XCTAssertTrue(error(#"[7,"denied"]"#).isPermissionDenied)
+    }
+
     func testPairingRequestsHaveTheirOwnTimeouts() {
         let configuration = GMClientConfiguration.default
         XCTAssertEqual(SessionHandler.hardTimeout(for: .createGaiaPairingClientInit, configuration: configuration), 20)
