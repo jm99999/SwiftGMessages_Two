@@ -115,6 +115,28 @@ struct PairingRootView: View {
                     }
                 }
 
+                if let report = model.pairingReport {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Error details").font(.headline)
+                            Spacer()
+                            Button {
+                                copyToClipboard(report)
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
+                            ShareLink(item: report)
+                        }
+                        Text(report)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 620)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+
                 if !model.pairingStatusText.isEmpty {
                     Text(model.pairingStatusText)
                         .foregroundStyle(.secondary)

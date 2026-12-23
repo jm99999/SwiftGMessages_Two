@@ -107,15 +107,19 @@ actor GMLiveClient: GMClientProtocol {
 
     func startGooglePairing(cookies: [String: String]) async throws -> String {
         await client.authData.setCookies(cookies)
-        _ = try await client.fetchConfig()
-        let (emoji, session) = try await client.startGaiaPairing()
+        _ = try await GMPairingStepError.run(.config) { try await client.fetchConfig() }
+        let (emoji, session) = try await GMPairingStepError.run(.start) {
+            try await client.startGaiaPairing()
+        }
         googlePairingSession = session
         return emoji
     }
 
     func finishGooglePairing() async throws {
         guard let session = googlePairingSession else { throw PairingError.missingInitPayload }
-        _ = try await client.finishGaiaPairing(session: session)
+        _ = try await GMPairingStepError.run(.confirm) {
+            try await client.finishGaiaPairing(session: session)
+        }
         googlePairingSession = nil
     }
 
@@ -311,6 +315,8 @@ final class GMAppModel: ObservableObject {
     // Pairing
     @Published var pairingQRCodeURL: String?
     @Published private(set) var pairingEmoji: String?
+    /// Details of the last failed Google pairing attempt, safe to share.
+    @Published private(set) var pairingReport: String?
     @Published var pairingStatusText: String = ""
 
     // Main UI
@@ -551,6 +557,7 @@ final class GMAppModel: ObservableObject {
 
     private func runGooglePairing(cookies: [String: String]) async {
         errorMessage = nil
+        pairingReport = nil
         typingIndicatorText = nil
         await stopPairingAttempt()
         guard !Task.isCancelled else { return }
@@ -588,6 +595,7 @@ final class GMAppModel: ObservableObject {
             pairingEmoji = nil
             pairingStatusText = ""
             screen = .needsPairing
+            pairingReport = GMPairingReport.make(for: error, cookies: cookies)
             errorMessage = Self.googlePairingErrorMessage(for: error)
             GMLog.error(.app, "Google account pairing failed: \(error.localizedDescription)")
         }
@@ -604,6 +612,7 @@ final class GMAppModel: ObservableObject {
     }
 
     nonisolated static func googlePairingErrorMessage(for error: Error) -> String {
+        let error = (error as? GMPairingStepError)?.underlying ?? error
         switch error {
         case PairingError.noDevicesFound:
             return "No phone found on this Google account. On your phone, open Google Messages, tap your profile picture, choose Device pairing and sign in with the same account."

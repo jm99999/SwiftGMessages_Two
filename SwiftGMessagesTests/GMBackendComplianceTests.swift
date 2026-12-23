@@ -107,6 +107,28 @@ struct GMBackendComplianceTests {
         }
         #expect(model.screen == .needsPairing)
         #expect(model.errorMessage?.contains("different emoji") == true)
+        #expect(model.pairingReport != nil)
+    }
+
+    @Test
+    func pairingReportHasGoogleDetailsButNoSecrets() {
+        let body = #"[7,"denied for me@example.com secret-cookie",[["type.googleapis.com/x.TachyonError",[49]]]]"#
+        var response = Authentication_ErrorResponse()
+        response.type = 7
+        response.message = "denied"
+        let error = GMPairingStepError(
+            step: .start,
+            underlying: GMHTTPError.requestError(statusCode: 403, body: Data(body.utf8), response: response)
+        )
+
+        let report = GMPairingReport.make(for: error, cookies: ["SID": "secret-cookie"])
+        #expect(report.contains("Step: 2."))
+        #expect(report.contains("HTTP status: 403"))
+        #expect(report.contains("Google code: 49"))
+        #expect(report.contains("present: SID"))
+        #expect(!report.contains("secret-cookie"))
+        #expect(!report.contains("me@example.com"))
+        #expect(GMAppModel.googlePairingErrorMessage(for: error).contains("code 49"))
     }
 
     @Test
