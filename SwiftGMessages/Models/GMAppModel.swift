@@ -349,6 +349,7 @@ final class GMAppModel: ObservableObject {
     private var googlePairingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var refreshConversationsTask: Task<Void, Never>?
+    private var loadMoreConversationsTask: Task<Void, Never>?
     private var refreshMessagesTask: Task<Void, Never>?
     private var pushRegistrationTask: Task<Void, Never>?
     private var backgroundSyncSchedulerTask: Task<Void, Never>?
@@ -686,6 +687,8 @@ final class GMAppModel: ObservableObject {
 
         refreshConversationsTask?.cancel()
         refreshConversationsTask = nil
+        loadMoreConversationsTask?.cancel()
+        loadMoreConversationsTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         refreshMessagesTask?.cancel()
@@ -817,21 +820,16 @@ final class GMAppModel: ObservableObject {
     func refreshConversations() async {
         guard let client else { return }
         GMLog.debug(.network, "Refreshing conversations (network)")
+        let folder = conversationFolder.requestFolder
         do {
-            conversations = try await fetchAllConversations(
-                client: client,
-                folder: conversationFolder.requestFolder,
-                pageSize: 75,
-                maxPages: 30
-            )
+            // Show the first page right away; older pages are filled in below without blocking.
+            let firstPage = try await client.listConversationsPage(count: 75, folder: folder, cursor: nil)
+            conversations = Self.mergeConversations(existing: [], incoming: firstPage.conversations)
+                .sorted(by: { $0.lastMessageTimestamp > $1.lastMessageTimestamp })
             if conversationFolder == .inbox {
                 await cache.saveConversations(conversations)
             }
-            if let first = conversations.first {
-                GMLog.info(.network, "Refreshed conversations count=\(conversations.count) sample.lastMessageTimestamp=\(describeTimestamp(first.lastMessageTimestamp))")
-            } else {
-                GMLog.info(.network, "Refreshed conversations count=0")
-            }
+            GMLog.info(.network, "Refreshed conversations page1 count=\(conversations.count) more=\(firstPage.hasCursor)")
 
             let previousSelection = selectedConversationID
             let resolvedSelection = resolvePreferredConversationID(
@@ -849,6 +847,15 @@ final class GMAppModel: ObservableObject {
             if selectionChanged || (messages.isEmpty && resolvedSelection != nil) {
                 await loadMessagesForSelected(reset: true, forceNetwork: false)
             }
+
+            // Backfill older conversations in the background so the list isn't held up.
+            loadMoreConversationsTask?.cancel()
+            if firstPage.hasCursor {
+                let startCursor = firstPage.cursor
+                loadMoreConversationsTask = Task { [weak self] in
+                    await self?.loadRemainingConversations(after: startCursor, folder: folder)
+                }
+            }
         } catch {
             if Self.shouldInvalidateSession(for: error) {
                 await handleSessionInvalidation(
@@ -860,6 +867,36 @@ final class GMAppModel: ObservableObject {
             errorMessage = "Failed to refresh conversations: \(error.localizedDescription)"
             GMLog.error(.network, "Failed to refresh conversations: \(error.localizedDescription)")
         }
+    }
+
+    /// Loads conversation pages after the first, merging each into the list as it arrives.
+    private func loadRemainingConversations(
+        after startCursor: Client_Cursor,
+        folder: Client_ListConversationsRequest.Folder
+    ) async {
+        guard let client else { return }
+        var cursor: Client_Cursor? = startCursor
+        var page = 1
+        while page < 30, !Task.isCancelled {
+            guard conversationFolder.requestFolder == folder else { return }
+            let response: Client_ListConversationsResponse
+            do {
+                response = try await client.listConversationsPage(count: 75, folder: folder, cursor: cursor)
+            } catch {
+                GMLog.warn(.network, "Background conversation page failed: \(error.localizedDescription)")
+                return
+            }
+            page += 1
+            guard !Task.isCancelled, conversationFolder.requestFolder == folder else { return }
+            conversations = Self.mergeConversations(existing: conversations, incoming: response.conversations)
+                .sorted(by: { $0.lastMessageTimestamp > $1.lastMessageTimestamp })
+            if conversationFolder == .inbox {
+                await cache.saveConversations(conversations)
+            }
+            guard response.hasCursor else { break }
+            cursor = response.cursor
+        }
+        GMLog.info(.network, "Background conversation backfill done total=\(conversations.count)")
     }
 
     func selectConversation(_ id: String?) async {
@@ -1758,41 +1795,6 @@ final class GMAppModel: ObservableObject {
         }
     }
 
-    private func fetchAllConversations(
-        client: any GMClientProtocol,
-        folder: Client_ListConversationsRequest.Folder,
-        pageSize: Int,
-        maxPages: Int
-    ) async throws -> [Conversations_Conversation] {
-        var cursor: Client_Cursor?
-        var all: [Conversations_Conversation] = []
-        var page = 0
-
-        while page < maxPages {
-            let response = try await client.listConversationsPage(
-                count: pageSize,
-                folder: folder,
-                cursor: cursor
-            )
-            page += 1
-
-            all = Self.mergeConversations(existing: all, incoming: response.conversations)
-            GMLog.info(
-                .network,
-                "Conversations page=\(page) pageCount=\(response.conversations.count) total=\(all.count) cursor=\(response.hasCursor ? "yes" : "no")"
-            )
-
-            guard response.hasCursor else { break }
-            cursor = response.cursor
-        }
-
-        if page == maxPages, cursor != nil {
-            GMLog.warn(.network, "Conversation pagination hit page cap=\(maxPages); list may be truncated")
-        }
-
-        return all.sorted(by: { $0.lastMessageTimestamp > $1.lastMessageTimestamp })
-    }
-
     private func resolvePreferredConversationID(
         previousSelection: String?,
         conversations: [Conversations_Conversation]
@@ -1979,6 +1981,8 @@ final class GMAppModel: ObservableObject {
         reconnectAttempts = 0
         refreshConversationsTask?.cancel()
         refreshConversationsTask = nil
+        loadMoreConversationsTask?.cancel()
+        loadMoreConversationsTask = nil
         refreshMessagesTask?.cancel()
         refreshMessagesTask = nil
         pushRegistrationTask?.cancel()
