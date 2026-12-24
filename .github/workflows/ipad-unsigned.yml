@@ -35,13 +35,9 @@ jobs:
             2>&1 | grep --line-buffered -E "error:|✘|✔|Test run|Test case|TEST SUCC|TEST FAIL|failed|Issue"
 
   build:
-    # Either runner produces the same arm64 iPad app; two are used because
-    # hosted Macs are sometimes out of capacity.
-    strategy:
-      fail-fast: false
-      matrix:
-        runner: [macos-26, macos-26-intel]
-    runs-on: ${{ matrix.runner }}
+    # The Intel runner builds the same arm64 iPad app. The Apple silicon one (macos-26) is usually
+    # out of capacity, which marked good runs as failed.
+    runs-on: macos-26-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -77,12 +73,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: SwiftGMessages-unsigned-${{ matrix.runner }}
+          name: SwiftGMessages-unsigned
           path: ${{ runner.temp }}/ipa/SwiftGMessages-unsigned.ipa
           if-no-files-found: error
 
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: build-log-${{ matrix.runner }}
+          name: build-log
           path: ${{ runner.temp }}/build.log
