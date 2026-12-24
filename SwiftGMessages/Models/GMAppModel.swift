@@ -350,6 +350,7 @@ final class GMAppModel: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var refreshConversationsTask: Task<Void, Never>?
     private var loadMoreConversationsTask: Task<Void, Never>?
+    private var foregroundRefreshTask: Task<Void, Never>?
     private var debugLogServer: GMDebugLogServer?
     private static let debugServerPort: UInt16 = 8699
     @Published private(set) var debugServerURL: String?
@@ -717,6 +718,8 @@ final class GMAppModel: ObservableObject {
         refreshConversationsTask = nil
         loadMoreConversationsTask?.cancel()
         loadMoreConversationsTask = nil
+        foregroundRefreshTask?.cancel()
+        foregroundRefreshTask = nil
         reconnectTask?.cancel()
         reconnectTask = nil
         refreshMessagesTask?.cancel()
@@ -767,6 +770,16 @@ final class GMAppModel: ObservableObject {
             GMLog.debug(.app, "Scene phase active")
             restartBackgroundSyncSchedulerIfNeeded()
             guard screen == .ready, let client else { return }
+            // Pull fresh data right away. These are plain HTTPS calls that don't need the long-poll,
+            // so they run in parallel with the reconnect below instead of waiting ~10s for it. The
+            // list shows cache instantly and updates when the phone answers.
+            foregroundRefreshTask?.cancel()
+            foregroundRefreshTask = Task { [weak self] in
+                guard let self else { return }
+                await self.refreshConversations()
+                guard !Task.isCancelled, self.selectedConversationID != nil else { return }
+                await self.loadMessagesForSelected(reset: true, forceNetwork: true)
+            }
             if !(await client.isConnected) {
                 scheduleReconnect(
                     reason: "Resuming connection...",
@@ -2011,6 +2024,8 @@ final class GMAppModel: ObservableObject {
         refreshConversationsTask = nil
         loadMoreConversationsTask?.cancel()
         loadMoreConversationsTask = nil
+        foregroundRefreshTask?.cancel()
+        foregroundRefreshTask = nil
         refreshMessagesTask?.cancel()
         refreshMessagesTask = nil
         pushRegistrationTask?.cancel()
