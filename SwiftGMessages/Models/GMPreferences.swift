@@ -1,6 +1,6 @@
 import Foundation
 
-enum GMPreferences {
+nonisolated enum GMPreferences {
     // Notifications
     static let notificationsEnabled = "gm_pref_notifications_enabled"
     static let notificationsPreview = "gm_pref_notifications_preview"
@@ -23,11 +23,15 @@ enum GMPreferences {
     static let debugServerEnabled = "gm_pref_debug_server_enabled"
     static let debugServerToken = "gm_pref_debug_server_token"
 
-    // Backend / push sync
+    // Background refresh
+    static let backgroundRefreshEnabled = "gm_pref_background_refresh_enabled"
+    static let backgroundSyncHistory = "gm_background_sync_history"
+    /// Messages up to this time have been seen or notified about.
+    static let notificationWatermark = "gm_notification_watermark"
+
+    // Web push
     static let pushConfigurationJSON = "gm_pref_push_configuration_json"
     static let pushRegistrationStatus = "gm_pref_push_registration_status"
-    static let backgroundSyncStatus = "gm_pref_background_sync_status"
-    static let backgroundSyncLastRunAt = "gm_pref_background_sync_last_run_at"
 
     static func registerDefaults() {
         UserDefaults.standard.register(defaults: [
@@ -47,9 +51,10 @@ enum GMPreferences {
 
             debugServerEnabled: false,
 
+            backgroundRefreshEnabled: true,
+
             pushConfigurationJSON: "{}",
             pushRegistrationStatus: "",
-            backgroundSyncStatus: "",
         ])
     }
 }

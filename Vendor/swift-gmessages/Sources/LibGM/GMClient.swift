@@ -5,14 +5,19 @@ import GMProto
 
 public enum GMClientError: Error, LocalizedError, Equatable {
     case notLoggedIn
-    case backgroundPollingExitedUncleanly
+    /// Google refused the saved login, even for a fresh token. Only pairing again helps.
+    case loginRejected
+    /// The phone's data can't be read with the saved keys, or the phone refuses this pairing.
+    case pairingRejected
 
     public var errorDescription: String? {
         switch self {
         case .notLoggedIn:
             return "Not logged in"
-        case .backgroundPollingExitedUncleanly:
-            return "Background polling exited before receiving data"
+        case .loginRejected:
+            return "Google no longer accepts this sign-in"
+        case .pairingRejected:
+            return "The phone no longer accepts this pairing"
         }
     }
 }
@@ -24,6 +29,9 @@ public actor GMClient {
 
     /// HTTP client
     private let httpClient: GMHTTPClient
+
+    /// Keeps the token fresh for every kind of request
+    private let tokenRefresher: TokenRefresher
 
     /// Session handler
     private let sessionHandler: SessionHandler
@@ -39,6 +47,9 @@ public actor GMClient {
 
     private var conversationsFetchedOnce = false
     private var gaiaHackyDeviceSwitcher = 0
+
+    /// Goes up with every disconnect, so that a connection attempt that was overtaken can tell.
+    private var connectionEpoch = 0
 
     /// Whether connected to the server
     public var isConnected: Bool {
@@ -72,19 +83,53 @@ public actor GMClient {
         configuration: GMClientConfiguration = .default
     ) async {
         let auth = authData ?? AuthData()
+        await self.init(
+            authData: auth,
+            httpClient: GMHTTPClient(authData: auth),
+            eventHandler: eventHandler,
+            autoReconnectAfterPairing: autoReconnectAfterPairing,
+            configuration: configuration
+        )
+    }
+
+    init(
+        authData auth: AuthData,
+        httpClient: GMHTTPClient,
+        eventHandler: (any GMEventHandler)?,
+        autoReconnectAfterPairing: Bool = true,
+        configuration: GMClientConfiguration = .default,
+        timing: LongPollConnection.Timing = .init()
+    ) async {
         self.authData = auth
-        self.httpClient = GMHTTPClient(authData: auth)
-        self.sessionHandler = SessionHandler(authData: auth, httpClient: httpClient, configuration: configuration)
+        self.httpClient = httpClient
+        self.tokenRefresher = TokenRefresher(authData: auth, httpClient: httpClient)
+        self.sessionHandler = SessionHandler(
+            authData: auth,
+            httpClient: httpClient,
+            tokenRefresher: tokenRefresher,
+            configuration: configuration
+        )
         self.longPoll = LongPollConnection(
             authData: auth,
             httpClient: httpClient,
             sessionHandler: sessionHandler,
+            tokenRefresher: tokenRefresher,
             configuration: configuration,
-            eventHandler: eventHandler,
-            onPaired: nil
+            timing: timing,
+            eventHandler: eventHandler
         )
-        self.mediaHandler = MediaHandler(authData: auth)
+        self.mediaHandler = MediaHandler(authData: auth, tokenRefresher: tokenRefresher)
         self.eventHandler = eventHandler
+
+        await tokenRefresher.setOnRefreshed { [weak self] in
+            await self?.emitEvent(.authTokenRefreshed)
+        }
+        await sessionHandler.setOnPairingRejected { [weak self] in
+            await self?.emitEvent(.listenFatalError(GMClientError.pairingRejected))
+        }
+        await longPoll.setOnRecoveryReconnect { [weak self] in
+            await self?.reconnectToRecover()
+        }
 
         // Match Go libgm: if a request is "stuck" for a few seconds, short-circuit the ditto pinger.
         await sessionHandler.setOnRequestSlow { [weak longPoll = self.longPoll] in
@@ -115,11 +160,7 @@ public actor GMClient {
             await longPoll.setOnPaired { [weak self] _ in
                 guard let self else { return }
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                do {
-                    try await self.reconnect()
-                } catch {
-                    await self.emitEvent(.listenFatalError(error))
-                }
+                await self.reconnectToRecover()
             }
         }
     }
@@ -160,124 +201,155 @@ public actor GMClient {
     }
 
     /// Connect to Google Messages
+    ///
+    /// Throws `CancellationError` if `disconnect()` is called before the connection is up.
     public func connect() async throws {
+        let epoch = connectionEpoch
         // Match Go libgm: refresh token before opening the stream to avoid races.
-        try await refreshTokenIfNeeded()
+        try await tokenRefresher.ensureFresh()
 
         let loggedIn = await isLoggedIn
         if loggedIn {
             // Match Go libgm: schedule an early "no data" check after connect.
             await longPoll.bumpNextDataReceiveCheck(after: 10 * 60)
-            await sessionHandler.startAckInterval()
         }
 
         // Start long-polling stream. After the first connect, send acks + set active session.
-        let onFirstConnect: (@Sendable () async -> Void)?
+        var onFirstConnect: (@Sendable () async -> Void)?
         if loggedIn {
             onFirstConnect = { [weak self] in
-                guard let self else { return }
-                await self.postConnect()
+                await self?.postConnect(epoch: epoch)
             }
-        } else {
-            onFirstConnect = nil
         }
         do {
-            try await longPoll.start(onFirstConnect: onFirstConnect)
+            try await longPoll.start(epoch: epoch, onFirstConnect: onFirstConnect)
+            if loggedIn { await sessionHandler.startAckInterval() }
             // Wait for the stream to actually open even in QR pairing mode, otherwise it's easy
             // to miss the pair event if the QR is scanned quickly (Go starts longpoll immediately).
             try await longPoll.waitForFirstConnect(timeout: 15)
         } catch {
-            await longPoll.stop()
-            await sessionHandler.stopAckInterval(flush: false)
+            if epoch == connectionEpoch {
+                await longPoll.stopSession(epoch: epoch)
+                await sessionHandler.stopAckInterval(flush: false)
+            }
             throw error
         }
     }
 
-    /// Disconnect from Google Messages
+    /// Disconnect from Google Messages, letting it know first which messages arrived.
     public func disconnect() async {
-        await longPoll.stop()
-        await sessionHandler.stopAckInterval(flush: true)
+        await endConnection()
+        await sessionHandler.sendAckRequest()
+    }
+
+    private func endConnection() async {
+        connectionEpoch += 1
+        await longPoll.stop(before: connectionEpoch)
+        await sessionHandler.stopAckInterval(flush: false)
     }
 
     /// Reconnect to Google Messages
     public func reconnect() async throws {
-        await disconnect()
+        await endConnection()
+        // The new connection doesn't have to wait for this.
+        Task { [sessionHandler] in await sessionHandler.sendAckRequest() }
         try await connect()
+    }
+
+    /// If the connection is pausing before its next attempt, try again now.
+    public func retryConnectionNow() async {
+        await longPoll.retryNow()
+    }
+
+    /// The phone stopped answering, and only a new connection may help.
+    private func reconnectToRecover() async {
+        do {
+            try await reconnect()
+        } catch is CancellationError {
+            // Someone disconnected or reconnected meanwhile, and that takes precedence.
+        } catch {
+            await emitEvent(.listenFatalError(error))
+        }
     }
 
     /// Open a short-lived background long-poll session (Go libgm `ConnectBackground` parity).
     ///
-    /// This is primarily used for push/background sync workflows where a full foreground connect
-    /// loop is not desired.
-    public func connectBackground() async throws {
-        if await longPoll.connected {
-            return
-        }
-
+    /// Any connection that is already open is replaced. The session ends once Google has stopped
+    /// sending data and `whileConnected` has finished. Receiving nothing is a normal result.
+    /// - Parameter whileConnected: Requests to make while the session is open. Replies from the phone
+    ///   arrive over the session, so requests can't be made after it has ended.
+    public func connectBackground(
+        whileConnected: (@Sendable () async -> Void)? = nil
+    ) async throws {
         let hasToken = await authData.tachyonAuthToken != nil
         let hasBrowser = await authData.browser != nil
         guard hasToken && hasBrowser else {
             throw GMClientError.notLoggedIn
         }
 
-        try await refreshTokenIfNeeded()
+        await endConnection()
+        let epoch = connectionEpoch
+        try await tokenRefresher.ensureFresh()
 
-        try await longPoll.start()
         do {
-            try await longPoll.waitForFirstConnect(timeout: 15)
+            try await longPoll.start(epoch: epoch, background: true)
+            try await longPoll.waitForFirstConnect(timeout: 12)
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                if let whileConnected {
+                    group.addTask { await whileConnected() }
+                }
+                group.addTask { [longPoll] in try await Self.waitUntilQuiet(longPoll) }
+                try await group.waitForAll()
+            }
         } catch {
-            await longPoll.stop()
+            await longPoll.stopSession(epoch: epoch)
             throw error
         }
 
-        var deadline = Date().addingTimeInterval(10)
-        var payloadCount = await longPoll.totalPayloadCount
-
-        while Date() < deadline {
-            if !(await longPoll.connected) {
-                break
-            }
-            try? await Task.sleep(nanoseconds: 250_000_000)
-
-            let newPayloadCount = await longPoll.totalPayloadCount
-            if newPayloadCount == payloadCount {
-                continue
-            }
-
-            payloadCount = newPayloadCount
-            let gotData = await longPoll.hasReceivedDataPayload
-            deadline = Date().addingTimeInterval(gotData ? 3 : 5)
-        }
-
-        await longPoll.stop()
+        await longPoll.stopSession(epoch: epoch)
+        try Task.checkCancellation()
         await sessionHandler.sendAckRequest()
+    }
 
-        if !(await longPoll.hasReceivedDataPayload) {
-            throw GMClientError.backgroundPollingExitedUncleanly
+    /// Returns once nothing has arrived for a few seconds.
+    private static func waitUntilQuiet(_ longPoll: LongPollConnection) async throws {
+        var payloadCount = await longPoll.totalPayloadCount
+        var deadline = Date().addingTimeInterval(5)
+        while Date() < deadline, await longPoll.connected {
+            try await Task.sleep(nanoseconds: 250_000_000)
+            let newCount = await longPoll.totalPayloadCount
+            if newCount != payloadCount {
+                payloadCount = newCount
+                deadline = Date().addingTimeInterval(3)
+            }
         }
     }
 
-    private func postConnect() async {
+    private func postConnect(epoch: Int) async {
+        func stillConnected() async -> Bool {
+            guard epoch == connectionEpoch else { return false }
+            return await longPoll.connected
+        }
+
         // Let the long poll stream stabilize.
         try? await Task.sleep(nanoseconds: 2_000_000_000)
 
         // Go libgm waits a bit longer if the initial backlog skip count is non-zero,
         // otherwise SetActiveSession/GET_UPDATES can be flaky on some accounts.
-        if await longPoll.pendingSkipCount > 0 {
-            for _ in 0..<3 {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                if await longPoll.pendingSkipCount == 0 { break }
-            }
+        for _ in 0..<3 where await longPoll.pendingSkipCount > 0 {
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
         }
 
         // Send any queued acks before GET_UPDATES.
+        guard await stillConnected() else { return }
         await sessionHandler.sendAckRequest()
         try? await Task.sleep(nanoseconds: 1_000_000_000)
 
+        guard await stillConnected() else { return }
         do {
             try await setActiveSession()
         } catch {
-            await emitEvent(.listenTemporaryError(error))
+            await emitEvent(.pingFailed(error: error, count: 1))
             return
         }
 
@@ -286,13 +358,7 @@ public actor GMClient {
     }
 
     public func setActiveSession() async throws {
-        await sessionHandler.resetSessionID()
-        let sid = await sessionHandler.currentSessionID
-        try await sessionHandler.sendRequestNoWait(
-            action: .getUpdates,
-            requestID: sid,
-            omitTTL: true
-        )
+        try await sessionHandler.requestUpdates(newSession: true)
     }
 
     public func isBugleDefault() async throws -> Bool {
@@ -311,7 +377,7 @@ public actor GMClient {
         }
 
         // Match Go libgm: start longpoll immediately so pairing events aren't missed.
-        try await longPoll.start()
+        try await longPoll.start(epoch: connectionEpoch)
 
         let qrURL = try generateQRCodeURL(
             pairingKey: response.pairingKey,
@@ -517,7 +583,7 @@ public actor GMClient {
         }
 
         // Start long-polling
-        try await longPoll.start()
+        try await longPoll.start(epoch: connectionEpoch)
         try await longPoll.waitForFirstConnect(timeout: 15)
 
         // Create pairing session
@@ -974,22 +1040,27 @@ public actor GMClient {
     ///   - messageID: The message ID to react to
     ///   - emoji: The emoji to send
     ///   - action: Add, remove, or switch reaction
+    @discardableResult
     public func sendReaction(
         messageID: String,
         emoji: String,
-        action: Client_SendReactionRequest.Action = .add
-    ) async throws {
+        action: Client_SendReactionRequest.Action = .add,
+        simPayload: Settings_SIMPayload? = nil
+    ) async throws -> Bool {
         var request = Client_SendReactionRequest()
         request.messageID = messageID
 
         var reactionData = Conversations_ReactionData()
         reactionData.unicode = emoji
-        reactionData.type = .custom
+        reactionData.type = Conversations_EmojiType(emoji: emoji)
         request.reactionData = reactionData
 
         request.action = action
+        if let simPayload {
+            request.simpayload = simPayload
+        }
 
-        _ = try await sendReaction(request)
+        return try await sendReaction(request).success
     }
 
     /// Send a raw send-reaction request.
@@ -1022,10 +1093,11 @@ public actor GMClient {
     }
 
     /// Update a conversation's status (e.g. archive/unarchive).
+    @discardableResult
     public func updateConversationStatus(
         conversationID: String,
         status: Conversations_ConversationStatus
-    ) async throws {
+    ) async throws -> Bool {
         var data = Client_UpdateConversationData()
         data.conversationID = conversationID
         data.status = status
@@ -1034,23 +1106,25 @@ public actor GMClient {
         request.conversationID = conversationID
         request.updateData = data
 
-        _ = try await updateConversation(request)
+        return try await updateConversation(request).success
     }
 
     /// Mute or unmute a conversation.
+    @discardableResult
     public func setConversationMuted(
         conversationID: String,
         isMuted: Bool
-    ) async throws {
-        var data = Client_UpdateConversationData()
+    ) async throws -> Bool {
+        // The conversation is named in `deleteData` here too; the action says what to do with it.
+        var data = Client_DeleteConversationData()
         data.conversationID = conversationID
-        data.mute = isMuted ? .mute : .unmute
 
         var request = Client_UpdateConversationRequest()
+        request.action = isMuted ? .muteConversation : .unmuteConversation
         request.conversationID = conversationID
-        request.updateData = data
+        request.deleteData = data
 
-        _ = try await updateConversation(request)
+        return try await updateConversation(request).success
     }
 
     /// Mark a message as read
@@ -1132,15 +1206,30 @@ public actor GMClient {
 
     // MARK: - Contacts
 
-    /// List all contacts
+    /// List all contacts. The phone sends them in pages.
     /// - Returns: List of contacts
     public func listContacts() async throws -> [Conversations_Contact] {
-        let response = try await listContactsResponse()
-        return response.contacts
+        var contacts: [Conversations_Contact] = []
+        var seenTokens: Set<String> = [""]
+        var pageToken = ""
+        while true {
+            let page: Client_ListContactsResponse
+            do {
+                page = try await listContactsResponse(pageToken: pageToken)
+            } catch {
+                // Some contacts are better than none.
+                if contacts.isEmpty || error is CancellationError { throw error }
+                return contacts
+            }
+            contacts += page.contacts
+            pageToken = page.nextPageToken
+            guard !page.contacts.isEmpty, seenTokens.insert(pageToken).inserted else { return contacts }
+        }
     }
 
-    public func listContactsResponse() async throws -> Client_ListContactsResponse {
+    public func listContactsResponse(pageToken: String = "") async throws -> Client_ListContactsResponse {
         var request = Client_ListContactsRequest()
+        request.pageToken = pageToken
         request.i1 = 1
         request.i2 = 350
         request.i3 = 50
@@ -1345,7 +1434,7 @@ public actor GMClient {
 
         // Go libgm only forces a refresh when first registering, or when the endpoint URL changes.
         if existing == nil || existing?.url != keys.url {
-            try await refreshTokenIfNeeded(pushKeysOverride: keys)
+            try await tokenRefresher.refresh(pushKeys: keys)
         }
 
         var settings = Client_SettingsUpdateRequest()
@@ -1358,72 +1447,6 @@ public actor GMClient {
     }
 
     // MARK: - Private Helpers
-
-    private func refreshTokenIfNeeded(pushKeysOverride: PushKeys? = nil) async throws {
-        guard await authData.browser != nil else { return }
-        if pushKeysOverride == nil {
-            guard await authData.needsTokenRefresh else { return }
-        }
-
-        var request = Authentication_RegisterRefreshRequest()
-
-        let requestID = UUID().uuidString.lowercased()
-        let timestamp = Int64(Date().timeIntervalSince1970 * 1_000_000) // microseconds
-
-        var authMessage = Authentication_AuthMessage()
-        authMessage.requestID = requestID
-        if let token = await authData.tachyonAuthToken {
-            authMessage.tachyonAuthToken = token
-        }
-        authMessage.network = await authData.authNetwork
-        authMessage.configVersion = GMConstants.makeConfigVersion()
-        request.messageAuth = authMessage
-
-        if let browser = await authData.browser {
-            request.currBrowserDevice = browser
-        }
-
-        request.unixTimestamp = timestamp
-
-        let refreshKey = await authData.refreshKey
-        request.signature = try refreshKey.signRefreshRequest(requestID: requestID, timestamp: timestamp)
-
-        var parameters = Authentication_RegisterRefreshRequest.Parameters()
-        parameters.emptyArr = Util_EmptyArr()
-
-        let keys: PushKeys?
-        if let pushKeysOverride {
-            keys = pushKeysOverride
-        } else {
-            keys = await authData.pushKeys
-        }
-        if let keys {
-            var more = Authentication_RegisterRefreshRequest.MoreParameters()
-            more.three = 3
-            var push = Authentication_RegisterRefreshRequest.PushRegistration()
-            push.type = "messages_web"
-            push.url = keys.url
-            push.p256Dh = keys.p256dh.base64URLEncodedStringNoPadding()
-            push.auth = keys.auth.base64URLEncodedStringNoPadding()
-            more.pushReg = push
-            parameters.moreParameters = more
-        }
-        request.parameters = parameters
-
-        request.messageType = 2
-
-        let response = try await httpClient.post(
-            url: GMConstants.registerRefreshURL,
-            encoding: .pblite,
-            request: request,
-            response: Authentication_RegisterRefreshResponse.self
-        )
-
-        if response.hasTokenData {
-            await authData.updateToken(token: response.tokenData.tachyonAuthToken, ttl: response.tokenData.ttl)
-            await emitEvent(.authTokenRefreshed)
-        }
-    }
 
     /// Emit an event
     private func emitEvent(_ event: GMEvent) async {

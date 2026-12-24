@@ -1,6 +1,8 @@
 import Foundation
 import GMProto
 import LinkPresentation
+import PhotosUI
+import QuickLook
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -8,15 +10,51 @@ import UniformTypeIdentifiers
 import AVFoundation
 #endif
 
+#if canImport(GameController)
+import GameController
+#endif
+
 #if os(macOS)
 import AppKit
+private typealias PlatformImage = NSImage
+#else
+import UIKit
+private typealias PlatformImage = UIImage
 #endif
 
 struct ConversationDetailView: View {
     @EnvironmentObject private var model: GMAppModel
 
+    var body: some View {
+        if let conversationID = model.selectedConversationID {
+            // A fresh view per conversation, so a draft, recording, picked file or scroll position
+            // can never carry over to someone else's thread.
+            ConversationThreadView(conversationID: conversationID)
+                .id(conversationID)
+        } else {
+            VStack(spacing: 12) {
+                Image(systemName: "bubble.left.and.bubble.right")
+                    .font(.system(size: 38, weight: .light))
+                    .foregroundStyle(.secondary)
+
+                Text("Select a conversation")
+                    .font(.headline)
+
+                Text("Choose a conversation from the list or start a new message.")
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+            }
+            .padding(24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+    }
+}
+
+private struct ConversationThreadView: View {
+    @EnvironmentObject private var model: GMAppModel
+    let conversationID: String
+
     private let bottomAnchorID = "gm-conversation-bottom-anchor"
-    private let bottomComposerClearance: CGFloat = 52
 
     private var messageSpacing: CGFloat {
         #if os(iOS)
@@ -34,9 +72,13 @@ struct ConversationDetailView: View {
         #endif
     }
 
-    @State private var draftText: String = ""
     @State private var isPickingFile = false
-    @State private var didInitialScrollConversationID: String?
+    @State private var isPickingPhoto = false
+    @State private var pickedPhoto: PhotosPickerItem?
+    @State private var attachment: GMOutgoingAttachment?
+    @State private var isLoadingAttachment = false
+    @State private var isNearBottom = true
+    @State private var isLoadingOlder = false
     @State private var isRecordingVoice = false
     @State private var voiceRecordingFileURL: URL?
     #if canImport(AVFoundation)
@@ -44,167 +86,266 @@ struct ConversationDetailView: View {
     #endif
 
     var body: some View {
-        if let conversationID = model.selectedConversationID {
-            let messageCount = model.messages.count
-            ZStack {
-                IMStyle.chatBackground.ignoresSafeArea()
+        VStack(spacing: 0) {
+            if model.isSyncingAllMessages, !model.syncProgressText.isEmpty {
+                HStack(spacing: 10) {
+                    ProgressView()
+                    Text(model.syncProgressText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                Divider()
+            }
 
-                VStack(spacing: 0) {
-                    if model.isSyncingAllMessages, !model.syncProgressText.isEmpty {
-                        HStack(spacing: 10) {
-                            ProgressView()
-                            Text(model.syncProgressText)
+            transcript
+        }
+        .background(IMStyle.chatBackground)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            ComposerBar(
+                initialText: model.draft(for: conversationID),
+                attachment: $attachment,
+                isLoadingAttachment: isLoadingAttachment,
+                isRecordingVoice: isRecordingVoice,
+                sims: model.sims,
+                selectedSIM: model.outgoingSIM(forConversation: conversationID),
+                canChooseSIM: model.canChooseSIM(forConversation: conversationID),
+                onChooseSIM: { model.chooseSIM($0, forConversation: conversationID) },
+                onTextChange: { text in
+                    model.setDraft(text, for: conversationID)
+                    Task { await model.userDraftTextDidChange(text, conversationID: conversationID) }
+                },
+                onPickPhoto: { isPickingPhoto = true },
+                onPickFile: { isPickingFile = true },
+                onSend: send,
+                onVoiceAction: { Task { await toggleVoiceRecording() } }
+            )
+            .padding(.horizontal, 10)
+            .padding(.bottom, 4)
+        }
+        .navigationTitle(conversationTitle)
+        #if os(iOS)
+        .navigationBarTitleDisplayMode(.inline)
+        #endif
+        .onDisappear {
+            Task { await stopVoiceRecording(send: false) }
+        }
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Section("Conversation") {
+                        Button {
+                            Task { await model.refreshOpenConversation() }
+                        } label: {
+                            Label("Refresh messages and participants", systemImage: "arrow.clockwise")
+                        }
+
+                        Button {
+                            Task { await model.syncAllMessagesForSelected() }
+                        } label: {
+                            Label("Sync entire conversation history", systemImage: "arrow.down.circle")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .accessibilityLabel("Chat Actions")
+                }
+            }
+        }
+        .photosPicker(
+            isPresented: $isPickingPhoto,
+            selection: $pickedPhoto,
+            matching: .any(of: [.images, .videos]),
+            // Android phones can't generally show HEIC; this asks Photos for JPEG and H.264.
+            preferredItemEncoding: .compatible
+        )
+        .onChange(of: pickedPhoto) { _, item in
+            guard let item else { return }
+            pickedPhoto = nil
+            loadAttachment {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    throw CocoaError(.fileReadUnknown)
+                }
+                return GMOutgoingAttachment(photoData: data, advertisedType: item.supportedContentTypes.first)
+            }
+        }
+        .fileImporter(
+            isPresented: $isPickingFile,
+            allowedContentTypes: [.image, .movie, .audio, .pdf, .text, .data],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                loadAttachment { try await GMOutgoingAttachment.load(from: url) }
+            case .failure(let error):
+                model.errorMessage = "File import failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transcript: some View {
+        if model.messages.isEmpty, model.messagesLoadFailed {
+            ContentUnavailableView {
+                Label("Couldn't Load Messages", systemImage: "exclamationmark.bubble")
+            } description: {
+                Text("Your phone didn't answer. Check that it's on and online.")
+            } actions: {
+                Button("Try Again") { Task { await model.refreshOpenConversation() } }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if model.messages.isEmpty, model.isLoadingMessages {
+            ProgressView("Loading messages...")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            messageList
+        }
+    }
+
+    private var messageList: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: messageSpacing) {
+                    if model.hasOlderMessages {
+                        Button {
+                            loadOlder(proxy: proxy)
+                        } label: {
+                            if isLoadingOlder {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Label("Load Earlier Messages", systemImage: "arrow.up")
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .disabled(isLoadingOlder)
+                    }
+
+                    let messages = model.messages
+                    let headers = Self.dateHeaders(for: messages)
+                    let isGroupChat = conversation?.isGroupChat ?? false
+                    let lastOutgoingID = messages.last(where: { $0.hasSenderParticipant && $0.senderParticipant.isMe })?.messageID
+                    ForEach(messages, id: \.messageID) { msg in
+                        VStack(spacing: messageSpacing) {
+                            if let header = headers[msg.messageID] {
+                                Text(header)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .padding(.top, 12)
+                                    .padding(.bottom, 4)
+                            }
+                            MessageBubbleRow(
+                                model: model,
+                                message: msg,
+                                isGroupChat: isGroupChat,
+                                isLastOutgoing: msg.messageID == lastOutgoingID
+                            )
+                        }
+                        .id(msg.messageID)
+                    }
+
+                    if let typing = model.typingIndicatorText {
+                        HStack {
+                            Text(typing)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Spacer()
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
-                        Divider()
+                        .padding(.top, 4)
                     }
 
-                    ScrollViewReader { proxy in
-                        GeometryReader { scrollGeometry in
-                            ScrollView {
-                                LazyVStack(spacing: messageSpacing) {
-                                    Button {
-                                        Task { await model.loadOlderMessages() }
-                                    } label: {
-                                        Label("Load Earlier Messages", systemImage: "arrow.up")
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 8)
-
-                                    let isGroupChat = model.conversations.first(where: { $0.conversationID == conversationID })?.isGroupChat ?? false
-                                    let lastOutgoingID = model.messages.last(where: { $0.hasSenderParticipant && $0.senderParticipant.isMe })?.messageID
-                                    ForEach(model.messages, id: \.messageID) { msg in
-                                        MessageBubbleRow(message: msg, isGroupChat: isGroupChat, lastOutgoingMessageID: lastOutgoingID)
-                                            .id(msg.messageID)
-                                    }
-
-                                    if let typing = model.typingIndicatorText {
-                                        HStack {
-                                            Text(typing)
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                            Spacer()
-                                        }
-                                        .padding(.top, 4)
-                                    }
-
-                                    Color.clear
-                                        .frame(height: bottomComposerClearance)
-
-                                    Color.clear
-                                        .frame(height: 1)
-                                        .id(bottomAnchorID)
-                                }
-                                .padding(.horizontal, transcriptHorizontalPadding)
-                                .padding(.bottom, 10)
-                                .frame(maxWidth: .infinity)
-                                .frame(minHeight: scrollGeometry.size.height, alignment: .bottom)
-                            }
-                            .defaultScrollAnchor(.bottom)
-                            .onAppear {
-                                scrollToBottomIfNeeded(proxy: proxy, conversationID: conversationID)
-                            }
-                            .onChange(of: conversationID) { _, newConversationID in
-                                scrollToBottomIfNeeded(proxy: proxy, conversationID: newConversationID)
-                            }
-                            .onChange(of: messageCount) { _, _ in
-                                scrollToBottomIfNeeded(proxy: proxy, conversationID: conversationID)
-                            }
-                        }
-                    }
+                    Color.clear
+                        .frame(height: 1)
+                        .id(bottomAnchorID)
+                }
+                .padding(.horizontal, transcriptHorizontalPadding)
+                .padding(.bottom, 10)
+                .frame(maxWidth: .infinity)
+            }
+            .defaultScrollAnchor(.bottom)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.visibleRect.maxY >= geometry.contentSize.height - 120
+            } action: { _, nearBottom in
+                isNearBottom = nearBottom
+            }
+            .onChange(of: model.messages.last?.messageID) { _, _ in
+                // Follow new messages only when already reading the newest ones, or after sending.
+                let last = model.messages.last
+                let sentByMe = last.map { $0.hasSenderParticipant && $0.senderParticipant.isMe } ?? false
+                guard isNearBottom || sentByMe else { return }
+                withAnimation(.easeOut(duration: 0.2)) {
+                    proxy.scrollTo(bottomAnchorID, anchor: .bottom)
                 }
             }
-            .overlay(alignment: .bottom) {
-                ComposerBar(
-                    text: $draftText,
-                    isRecordingVoice: isRecordingVoice,
-                    onAttach: { isPickingFile = true },
-                    onSend: sendDraftMessage,
-                    onVoiceAction: { Task { await toggleVoiceRecording() } }
-                )
-                .padding(.horizontal, 10)
-                .padding(.bottom, 4)
-            }
-            .navigationTitle(conversationTitle(for: conversationID))
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .onDisappear {
-                Task { await stopVoiceRecording(send: false) }
-            }
-            .onChange(of: draftText) { _, newValue in
-                Task { await model.userDraftTextDidChange(newValue) }
-            }
-            .toolbar {
-                ToolbarItem(placement: .primaryAction) {
-                    Menu {
-                        Section("Conversation") {
-                            Button {
-                                Task { await model.refreshConversations() }
-                            } label: {
-                                Label("Refresh messages and participants", systemImage: "arrow.clockwise")
-                            }
-
-                            Button {
-                                Task { await model.syncAllMessagesForSelected() }
-                            } label: {
-                                Label("Sync entire conversation history", systemImage: "arrow.down.circle")
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis.circle")
-                            .accessibilityLabel("Chat Actions")
-                    }
-                }
-            }
-            .fileImporter(
-                isPresented: $isPickingFile,
-                allowedContentTypes: [.image, .movie, .audio, .pdf, .text, .data],
-                allowsMultipleSelection: false
-            ) { result in
-                switch result {
-                case .success(let urls):
-                    guard let url = urls.first else { return }
-                    Task { await model.sendMedia(fileURL: url, caption: nil) }
-                case .failure(let error):
-                    model.errorMessage = "File import failed: \(error.localizedDescription)"
-                }
-            }
-        } else {
-            VStack(spacing: 12) {
-                Image(systemName: "bubble.left.and.bubble.right")
-                    .font(.system(size: 38, weight: .light))
-                    .foregroundStyle(.secondary)
-
-                Text("Select a conversation")
-                    .font(.headline)
-
-                #if os(iOS)
-                Text("Choose a conversation from Messages or start a new message.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                #else
-                Text("Choose a conversation from the sidebar or start a new message.")
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                #endif
-            }
-            .padding(24)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
-    private func sendDraftMessage() {
-        let toSend = draftText
-        draftText = ""
-        Task { await model.sendMessage(text: toSend) }
+    private var conversation: Conversations_Conversation? {
+        model.conversations.first(where: { $0.conversationID == conversationID })
+    }
+
+    private var conversationTitle: String {
+        guard let conversation, !conversation.name.isEmpty else { return "Conversation" }
+        return conversation.name
+    }
+
+    /// A heading above the first message of each day, and after any gap of an hour or more.
+    private static func dateHeaders(for messages: [Conversations_Message]) -> [String: String] {
+        var headers: [String: String] = [:]
+        var previous: Date?
+        let calendar = Calendar.current
+        for message in messages {
+            let date = gmDate(from: message.timestamp)
+            if let previous, date.timeIntervalSince(previous) < 3600, calendar.isDate(previous, inSameDayAs: date) {
+                // Same stretch of conversation.
+            } else {
+                headers[message.messageID] = date.formatted(date: .abbreviated, time: .shortened)
+            }
+            previous = date
+        }
+        return headers
+    }
+
+    private func loadOlder(proxy: ScrollViewProxy) {
+        guard !isLoadingOlder else { return }
+        isLoadingOlder = true
+        let firstID = model.messages.first?.messageID
+        Task {
+            await model.loadOlderMessages()
+            isLoadingOlder = false
+            // Stay on the message that was at the top instead of jumping.
+            if let firstID { proxy.scrollTo(firstID, anchor: .top) }
+        }
+    }
+
+    private func loadAttachment(_ load: @escaping () async throws -> GMOutgoingAttachment) {
+        isLoadingAttachment = true
+        Task {
+            defer { isLoadingAttachment = false }
+            do {
+                attachment = try await load()
+            } catch {
+                model.errorMessage = "Couldn't read that file: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func send(_ text: String) {
+        let outgoing = attachment
+        attachment = nil
+        model.setDraft("", for: conversationID)
+        Task {
+            if let outgoing {
+                await model.sendMedia(outgoing, caption: text, to: conversationID)
+            } else {
+                await model.sendMessage(text: text, to: conversationID)
+            }
+        }
     }
 
     @MainActor
@@ -294,8 +435,14 @@ struct ConversationDetailView: View {
             return
         }
 
-        await model.sendMedia(fileURL: fileURL, caption: nil)
-        try? FileManager.default.removeItem(at: fileURL)
+        do {
+            // Loaded into memory first, so the recording can be sent again if the upload fails.
+            let recording = try await GMOutgoingAttachment.load(from: fileURL)
+            try? FileManager.default.removeItem(at: fileURL)
+            await model.sendMedia(recording, caption: nil, to: conversationID)
+        } catch {
+            model.errorMessage = "Couldn't read the recording: \(error.localizedDescription)"
+        }
     }
 
     @MainActor
@@ -330,74 +477,37 @@ struct ConversationDetailView: View {
         return false
         #endif
     }
-
-    private func conversationTitle(for id: String) -> String {
-        if let conv = model.conversations.first(where: { $0.conversationID == id }) {
-            return conv.name.isEmpty ? conv.conversationID : conv.name
-        }
-        return id
-    }
-
-    private func scrollToBottomIfNeeded(proxy: ScrollViewProxy, conversationID: String) {
-        guard model.selectedConversationID == conversationID else { return }
-
-        let isInitialScroll = didInitialScrollConversationID != conversationID
-        let performScroll = {
-            guard model.selectedConversationID == conversationID else { return }
-            let didScroll = scrollToBottom(proxy: proxy, animated: !isInitialScroll)
-            if didScroll, isInitialScroll {
-                didInitialScrollConversationID = conversationID
-            }
-        }
-        performScroll()
-
-        if isInitialScroll {
-            // One additional pass catches cases where layout finalizes after onAppear.
-            DispatchQueue.main.async(execute: performScroll)
-        }
-    }
-
-    @discardableResult
-    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) -> Bool {
-        if animated {
-            withAnimation(.easeOut(duration: 0.2)) {
-                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
-            }
-        } else {
-            var transaction = Transaction()
-            transaction.disablesAnimations = true
-            withTransaction(transaction) {
-                proxy.scrollTo(bottomAnchorID, anchor: .bottom)
-            }
-        }
-
-        return true
-    }
 }
 
 private struct MessageBubbleRow: View {
-    @EnvironmentObject private var model: GMAppModel
     @AppStorage(GMPreferences.linkPreviewsEnabled) private var linkPreviewsEnabled: Bool = true
     @AppStorage(GMPreferences.autoLoadLinkPreviews) private var autoLoadLinkPreviews: Bool = true
 
+    // Held without observing it: a row only depends on its message, and observing the whole model
+    // would redraw every visible bubble on each change anywhere in the app.
+    let model: GMAppModel
     let message: Conversations_Message
     let isGroupChat: Bool
-    let lastOutgoingMessageID: String?
+    let isLastOutgoing: Bool
 
     @State private var isShowingDetails = false
+    @State private var isConfirmingDelete = false
+
+    private var isOutgoing: Bool {
+        message.hasSenderParticipant ? message.senderParticipant.isMe : false
+    }
 
     var body: some View {
-        let isOutgoing = message.hasSenderParticipant ? message.senderParticipant.isMe : false
-        let isLastOutgoing = isOutgoing && (message.messageID == lastOutgoingMessageID)
+        let isOutgoing = self.isOutgoing
         let bubbleColor = isOutgoing ? IMStyle.outgoingBubble : IMStyle.incomingBubble
         let textColor: Color = isOutgoing ? .white : .primary
-        let senderName = messageSenderName
+        let alignment: Alignment = isOutgoing ? .trailing : .leading
 
         HStack(alignment: .bottom, spacing: 10) {
             if isOutgoing { Spacer(minLength: 60) }
 
             VStack(alignment: isOutgoing ? .trailing : .leading, spacing: 4) {
-                if isGroupChat, !isOutgoing, let senderName {
+                if isGroupChat, !isOutgoing, let senderName = messageSenderName {
                     Text(senderName)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -413,26 +523,22 @@ private struct MessageBubbleRow: View {
                             .tint(isOutgoing ? .white.opacity(0.95) : IMStyle.outgoingBubble)
                     }
 
-                    #if os(macOS)
                     if linkPreviewsEnabled, let url = firstURL(in: messageText) {
                         InlineLinkPreview(
+                            model: model,
                             url: url,
                             isOutgoing: isOutgoing,
-                            autoLoad: autoLoadLinkPreviews
+                            // Loading a link tells its owner it was seen, so not for spam.
+                            autoLoad: autoLoadLinkPreviews && model.conversationFolder != .spam
                         )
                     }
-                    #endif
 
                     ForEach(mediaItems) { item in
-                        #if os(macOS)
                         if item.isImageLike {
-                            InlineImageAttachment(media: item.media, isOutgoing: isOutgoing)
+                            InlineImageAttachment(model: model, media: item.media, isOutgoing: isOutgoing)
                         } else {
-                            AttachmentCard(media: item.media, isOutgoing: isOutgoing)
+                            AttachmentCard(model: model, media: item.media, isOutgoing: isOutgoing)
                         }
-                        #else
-                        AttachmentCard(media: item.media, isOutgoing: isOutgoing)
-                        #endif
                     }
                 }
                 .padding(.vertical, 9)
@@ -444,13 +550,31 @@ private struct MessageBubbleRow: View {
                             .strokeBorder(.secondary.opacity(0.12))
                     }
                 }
-                .frame(maxWidth: 520, alignment: isOutgoing ? .trailing : .leading)
+                .frame(maxWidth: 520, alignment: alignment)
+                .onTapGesture {
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        isShowingDetails.toggle()
+                    }
+                }
 
-                if isLastOutgoing, let status = deliveryStatusText {
+                if let failure = failureText {
+                    HStack(spacing: 8) {
+                        Label(failure, systemImage: "exclamationmark.circle.fill")
+                            .foregroundStyle(.red)
+                        if isOutgoing {
+                            Button("Send Again") {
+                                Task { await model.retryMessage(message) }
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .font(.caption)
+                    .padding(.horizontal, 8)
+                    .frame(maxWidth: 520, alignment: alignment)
+                } else if isLastOutgoing, let status = deliveryStatusText {
                     Text(status)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                        .monospacedDigit()
                         .padding(.horizontal, 8)
                         .frame(maxWidth: 520, alignment: .trailing)
                 }
@@ -462,51 +586,51 @@ private struct MessageBubbleRow: View {
                         }
                     }
                     .padding(.horizontal, 8)
-                    .frame(maxWidth: 520, alignment: isOutgoing ? .trailing : .leading)
+                    .frame(maxWidth: 520, alignment: alignment)
                 }
 
-                #if os(macOS)
                 if isShowingDetails {
                     Text(timestampText)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .monospacedDigit()
                         .padding(.horizontal, 8)
-                        .frame(maxWidth: 520, alignment: isOutgoing ? .trailing : .leading)
+                        .frame(maxWidth: 520, alignment: alignment)
                         .transition(.opacity)
                 }
-                #endif
             }
 
             if !isOutgoing { Spacer(minLength: 60) }
         }
-        #if os(macOS)
-        .onTapGesture {
-            withAnimation(.easeOut(duration: 0.15)) {
-                isShowingDetails.toggle()
-            }
-        }
-        #endif
         .contextMenu {
             if let text = messageText, !text.isEmpty {
-                Button("Copy Text") {
+                Button("Copy Text", systemImage: "doc.on.doc") {
                     copyToClipboard(text)
                 }
             }
 
-            Menu("React") {
-                ForEach(["👍", "❤️", "😂", "😮", "😢", "😡"], id: \.self) { emoji in
-                    Button(emoji) {
-                        Task { await model.react(to: message.messageID, emoji: emoji) }
+            if !message.isLocalPlaceholder {
+                Menu("React") {
+                    ForEach(["👍", "❤️", "😂", "😮", "😢", "😡"], id: \.self) { emoji in
+                        Button(emoji) {
+                            Task { await model.react(to: message.messageID, emoji: emoji) }
+                        }
                     }
                 }
             }
 
             Divider()
 
-            Button("Delete Message", role: .destructive) {
+            Button("Delete Message", systemImage: "trash", role: .destructive) {
+                isConfirmingDelete = true
+            }
+        }
+        .confirmationDialog("Delete this message?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
                 Task { await model.deleteMessage(messageID: message.messageID) }
             }
+        } message: {
+            Text(message.isLocalPlaceholder ? "It hasn't been confirmed as sent." : "It will also be deleted on your phone.")
         }
     }
 
@@ -531,22 +655,31 @@ private struct MessageBubbleRow: View {
     }
 
     private var timestampText: String {
-        gmDate(from: message.timestamp).formatted(date: .numeric, time: .shortened)
+        gmDate(from: message.timestamp).formatted(date: .abbreviated, time: .shortened)
+    }
+
+    private var failureText: String? {
+        let status = message.messageStatus
+        if status.status.isOutgoingFailure {
+            return status.statusText.isEmpty || !message.isLocalPlaceholder ? "Not sent" : status.statusText
+        }
+        return status.status.isIncomingFailure ? "Your phone couldn't download this message" : nil
     }
 
     private var deliveryStatusText: String? {
-        let status = message.messageStatus.status
-        switch status {
+        switch message.messageStatus.status {
         case .outgoingDisplayed:
             return "Read"
         case .outgoingDelivered:
             return "Delivered"
         case .outgoingComplete:
             return "Sent"
+        case .outgoingNotDeliveredYet:
+            return "Sent, not delivered yet"
+        case .outgoingScheduled:
+            return "Scheduled"
         case .outgoingSending, .outgoingYetToSend, .outgoingValidating, .outgoingResending, .outgoingAwaitingRetry, .outgoingSendAfterProcessing:
             return "Sending..."
-        case .outgoingFailedGeneric, .outgoingFailedTooLarge, .outgoingFailedNoRetryNoFallback, .outgoingFailedRecipientLostRcs, .outgoingFailedRecipientLostEncryption, .outgoingFailedRecipientDidNotDecrypt, .outgoingFailedRecipientDidNotDecryptNoMoreRetry:
-            return "Failed"
         default:
             return nil
         }
@@ -585,13 +718,6 @@ private struct MessageBubbleRow: View {
         return out
     }
 
-    private func copyToClipboard(_ s: String) {
-        #if os(macOS)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(s, forType: .string)
-        #endif
-    }
-
     private static let urlDetector: NSDataDetector? = try? NSDataDetector(
         types: NSTextCheckingResult.CheckingType.link.rawValue
     )
@@ -625,6 +751,15 @@ private struct MessageBubbleRow: View {
     }
 }
 
+private func copyToClipboard(_ s: String) {
+    #if os(macOS)
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(s, forType: .string)
+    #else
+    UIPasteboard.general.string = s
+    #endif
+}
+
 private struct MediaItem: Identifiable {
     let id: String
     let media: Conversations_MediaContent
@@ -641,11 +776,10 @@ private struct MediaItem: Identifiable {
     }
 }
 
-#if os(macOS)
 private struct InlineLinkPreview: View {
-    @EnvironmentObject private var model: GMAppModel
     @Environment(\.openURL) private var openURL
 
+    let model: GMAppModel
     let url: URL
     let isOutgoing: Bool
     let autoLoad: Bool
@@ -674,10 +808,7 @@ private struct InlineLinkPreview: View {
         }
         .contextMenu {
             Button("Copy URL") {
-                #if os(macOS)
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(url.absoluteString, forType: .string)
-                #endif
+                copyToClipboard(url.absoluteString)
             }
             Button("Open in Browser") { openURL(url) }
         }
@@ -742,36 +873,43 @@ private struct InlineLinkPreview: View {
     }
 }
 
+#if os(macOS)
 private struct LPLinkViewRepresentable: NSViewRepresentable {
     let metadata: LPLinkMetadata
 
-    func makeNSView(context: Context) -> LPLinkView {
+    func makeNSView(context: Context) -> LPLinkView { LPLinkView(metadata: metadata) }
+    func updateNSView(_ nsView: LPLinkView, context: Context) {}
+}
+#else
+private struct LPLinkViewRepresentable: UIViewRepresentable {
+    let metadata: LPLinkMetadata
+
+    func makeUIView(context: Context) -> LPLinkView {
         let view = LPLinkView(metadata: metadata)
-        view.translatesAutoresizingMaskIntoConstraints = false
+        // The surrounding button opens the link.
+        view.isUserInteractionEnabled = false
         return view
     }
 
-    func updateNSView(_ nsView: LPLinkView, context: Context) {
-        // Metadata is set at creation time; no update needed.
-    }
+    func updateUIView(_ uiView: LPLinkView, context: Context) {}
 }
 #endif
 
-#if os(macOS)
 private struct InlineImageAttachment: View {
-    @EnvironmentObject private var model: GMAppModel
+    let model: GMAppModel
     @AppStorage(GMPreferences.autoLoadImagePreviews) private var autoLoadImagePreviews: Bool = true
     let media: Conversations_MediaContent
     let isOutgoing: Bool
 
-    @State private var image: NSImage?
+    @State private var image: PlatformImage?
+    @State private var previewURL: URL?
     @State private var isLoading: Bool = false
     @State private var errorText: String?
 
     var body: some View {
         ZStack {
             if let image {
-                Image(nsImage: image)
+                platformImage(image)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(maxWidth: 320, maxHeight: 260)
@@ -809,8 +947,12 @@ private struct InlineImageAttachment: View {
         }
         .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         .onTapGesture {
-            Task { await load(preferThumbnail: false) }
+            Task { await openFullSize() }
         }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Photo")
+        .accessibilityAddTraits(.isButton)
+        .quickLookPreview($previewURL)
         .task(id: taskID) {
             guard autoLoadImagePreviews else { return }
             await load(preferThumbnail: true)
@@ -825,6 +967,24 @@ private struct InlineImageAttachment: View {
         return "\(full)|\(thumb)|\(inlineCount)|\(media.mimeType)|\(media.mediaName)|\(media.size)"
     }
 
+    private func platformImage(_ image: PlatformImage) -> Image {
+        #if os(macOS)
+        Image(nsImage: image)
+        #else
+        Image(uiImage: image)
+        #endif
+    }
+
+    private func openFullSize() async {
+        await load(preferThumbnail: false)
+        guard errorText == nil else { return }
+        do {
+            previewURL = try await model.previewFileURL(for: media)
+        } catch {
+            errorText = error.localizedDescription
+        }
+    }
+
     private func load(preferThumbnail: Bool) async {
         // Keep whatever image we have already; just avoid parallel downloads.
         guard !isLoading else { return }
@@ -834,7 +994,7 @@ private struct InlineImageAttachment: View {
         do {
             let url = try await model.ensureAttachmentFileURL(media, preferThumbnail: preferThumbnail)
             let loaded = await Task.detached(priority: .userInitiated) {
-                NSImage(contentsOf: url)
+                PlatformImage(contentsOfFile: url.path)
             }.value
 
             if let loaded {
@@ -848,16 +1008,18 @@ private struct InlineImageAttachment: View {
         }
     }
 }
-#endif
-
 private struct AttachmentCard: View {
-    @EnvironmentObject private var model: GMAppModel
+    let model: GMAppModel
     let media: Conversations_MediaContent
     let isOutgoing: Bool
 
+    @State private var isLoading = false
+    @State private var errorText: String?
+    @State private var previewURL: URL?
+
     var body: some View {
         Button {
-            Task { await model.downloadAndOpenMedia(media) }
+            Task { await open() }
         } label: {
             HStack(spacing: 10) {
                 Image(systemName: iconName)
@@ -875,23 +1037,41 @@ private struct AttachmentCard: View {
                         Text(subtitleText)
                             .font(.caption2)
                             .foregroundStyle(isOutgoing ? .white.opacity(0.85) : .secondary)
-                            .lineLimit(1)
+                            .lineLimit(errorText == nil ? 1 : 3)
                     }
                 }
 
                 Spacer(minLength: 8)
 
-                Image(systemName: "arrow.down.circle.fill")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(isOutgoing ? .white.opacity(0.95) : .secondary)
+                if isLoading {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "arrow.down.circle.fill")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(isOutgoing ? .white.opacity(0.95) : .secondary)
+                }
             }
             .padding(10)
             .background(cardBackground, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         }
         .buttonStyle(.plain)
+        .disabled(isLoading)
+        .quickLookPreview($previewURL)
+    }
+
+    private func open() async {
+        isLoading = true
+        defer { isLoading = false }
+        do {
+            previewURL = try await model.previewFileURL(for: media)
+            errorText = nil
+        } catch {
+            errorText = error.localizedDescription
+        }
     }
 
     private var subtitleText: String {
+        if let errorText { return errorText }
         var parts: [String] = []
         if !media.mimeType.isEmpty { parts.append(media.mimeType) }
         if media.size > 0 { parts.append(ByteCountFormatter.string(fromByteCount: media.size, countStyle: .file)) }
@@ -938,75 +1118,200 @@ private struct ReactionCapsule: View {
     }
 }
 
-private struct ComposerBar: View {
-    @Binding var text: String
-    let isRecordingVoice: Bool
-    let onAttach: () -> Void
-    let onSend: () -> Void
-    let onVoiceAction: () -> Void
+/// Shows which SIM a text goes out on, and lets it be switched.
+private struct SIMMenu: View {
+    let sims: [GMSIM]
+    let selectedID: String?
+    let isEnabled: Bool
+    let onChoose: (String) -> Void
+
+    private var selected: GMSIM? { sims.first(where: { $0.id == selectedID }) }
 
     var body: some View {
-        let canSend = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-        HStack(alignment: .center, spacing: 10) {
-            Button {
-                onAttach()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 17, weight: .semibold))
-                    .frame(width: 30, height: 30)
-            }
-            .buttonStyle(.plain)
-            .glassEffect(.regular.tint(.white.opacity(0.16)).interactive(), in: Circle())
-            .help("Attach a file")
-
-            HStack(alignment: .center, spacing: 8) {
-                TextField("Message", text: $text, axis: .vertical)
-                    .textFieldStyle(.plain)
-                    .lineLimit(1...6)
-                    .font(.system(size: 15))
-                    .padding(.leading, 11)
-                    .padding(.vertical, 7)
-
-                if canSend {
-                    Button {
-                        onSend()
-                    } label: {
-                        Image(systemName: "arrow.up")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .frame(width: 24, height: 24)
-                            .background {
-                                Circle()
-                                    .fill(IMStyle.outgoingBubble)
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .keyboardShortcut(.return, modifiers: [])
-                    .accessibilityLabel("Send message")
-                } else {
-                    Button {
-                        onVoiceAction()
-                    } label: {
-                        Image(systemName: isRecordingVoice ? "stop.fill" : "waveform")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
-                            .frame(width: 24, height: 24, alignment: .center)
-                            .background {
-                                if isRecordingVoice {
-                                    Circle()
-                                        .fill(Color.red.opacity(0.14))
-                                }
-                            }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(isRecordingVoice ? "Stop recording and send voice message" : "Record voice message")
+        Menu {
+            Picker("Send with", selection: Binding(
+                get: { selectedID ?? "" },
+                set: { onChoose($0) }
+            )) {
+                ForEach(sims) { sim in
+                    Text(sim.label).tag(sim.id)
                 }
             }
-            .padding(.trailing, 6)
-            .frame(minHeight: 36)
-            .glassEffect(.regular.interactive(), in: Capsule())
+        } label: {
+            Label(selected?.shortLabel ?? "SIM", systemImage: "simcard")
+                .font(.caption.weight(.semibold))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .frame(minHeight: 30)
         }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .disabled(!isEnabled)
+        .help(isEnabled ? "Choose which SIM to send with" : "This group stays on the SIM it was joined with")
+        .accessibilityLabel("Sending with \(selected?.label ?? "the phone's choice of SIM")")
+    }
+}
+
+private struct ComposerBar: View {
+    let initialText: String
+    @Binding var attachment: GMOutgoingAttachment?
+    let isLoadingAttachment: Bool
+    let isRecordingVoice: Bool
+    let sims: [GMSIM]
+    let selectedSIM: GMSIM?
+    let canChooseSIM: Bool
+    let onChooseSIM: (String) -> Void
+    let onTextChange: (String) -> Void
+    let onPickPhoto: () -> Void
+    let onPickFile: () -> Void
+    let onSend: (String) -> Void
+    let onVoiceAction: () -> Void
+
+    // Kept here, not in the thread view, so typing doesn't redraw the transcript.
+    @State private var text = ""
+    @State private var didRestoreDraft = false
+    @FocusState private var isFocused: Bool
+
+    private var canSend: Bool {
+        attachment != nil || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if isLoadingAttachment || attachment != nil {
+                attachmentChip
+            }
+
+            HStack(alignment: .bottom, spacing: 6) {
+                Menu {
+                    Button("Photo or Video", systemImage: "photo", action: onPickPhoto)
+                    Button("File", systemImage: "doc", action: onPickFile)
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.body.weight(.semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .glassEffect(.regular.tint(.white.opacity(0.16)).interactive(), in: Circle())
+                .accessibilityLabel("Attach")
+
+                if sims.count > 1 {
+                    SIMMenu(
+                        sims: sims,
+                        selectedID: selectedSIM?.id,
+                        isEnabled: canChooseSIM,
+                        onChoose: onChooseSIM
+                    )
+                }
+
+                HStack(alignment: .bottom, spacing: 4) {
+                    TextField("Message", text: $text, axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(1...6)
+                        .font(.body)
+                        .padding(.leading, 14)
+                        .padding(.vertical, 11)
+                        .focused($isFocused)
+                        .onKeyPress(.return, phases: .down) { press in
+                            // Return sends; Shift-Return starts a new line.
+                            guard !press.modifiers.contains(.shift) else { return .ignored }
+                            send()
+                            return .handled
+                        }
+
+                    if canSend, !isRecordingVoice {
+                        Button(action: send) {
+                            Image(systemName: "arrow.up")
+                                .font(.subheadline.weight(.bold))
+                                .foregroundStyle(.white)
+                                .frame(width: 30, height: 30)
+                                .background(IMStyle.outgoingBubble, in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .keyboardShortcut(.return, modifiers: .command)
+                        .accessibilityLabel("Send message")
+                    } else {
+                        Button(action: onVoiceAction) {
+                            Image(systemName: isRecordingVoice ? "stop.fill" : "waveform")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(isRecordingVoice ? Color.red : Color.secondary)
+                                .frame(width: 30, height: 30)
+                                .background {
+                                    if isRecordingVoice {
+                                        Circle().fill(Color.red.opacity(0.14))
+                                    }
+                                }
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(isRecordingVoice ? "Stop recording and send voice message" : "Record voice message")
+                    }
+                }
+                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+            }
+        }
+        .onChange(of: text) { _, newValue in
+            guard didRestoreDraft else { return }
+            onTextChange(newValue)
+        }
+        .task {
+            text = initialText
+            // Let the restored draft settle, so it isn't reported to the other side as typing.
+            try? await Task.sleep(for: .milliseconds(100))
+            didRestoreDraft = true
+            // With a keyboard attached, be ready to type. Without one this would pop up the
+            // on-screen keyboard every time a conversation is opened.
+            if Self.hasHardwareKeyboard { isFocused = true }
+        }
+    }
+
+    private var attachmentChip: some View {
+        HStack(spacing: 8) {
+            if let attachment {
+                Image(systemName: "paperclip")
+                Text(attachment.fileName).lineLimit(1)
+                Text(ByteCountFormatter.string(fromByteCount: Int64(attachment.data.count), countStyle: .file))
+                    .foregroundStyle(.secondary)
+                Button {
+                    self.attachment = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .frame(width: 44, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Remove attachment")
+            } else {
+                ProgressView().controlSize(.small)
+                Text("Loading attachment...")
+            }
+        }
+        .font(.caption)
+        .padding(.leading, 12)
+        .frame(minHeight: 36)
+        .background(.thinMaterial, in: Capsule())
+    }
+
+    private static var hasHardwareKeyboard: Bool {
+        #if os(macOS)
+        true
+        #elseif canImport(GameController)
+        GCKeyboard.coalesced != nil
+        #else
+        false
+        #endif
+    }
+
+    private func send() {
+        guard canSend, !isLoadingAttachment else { return }
+        let outgoing = text
+        text = ""
+        onSend(outgoing)
     }
 }
 

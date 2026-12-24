@@ -18,13 +18,12 @@ The library updates server settings and caches keys in `AuthData.pushKeys`.
 
 ## Background Sync
 
-Use `connectBackground()` for short sync windows (typical push-triggered worker flow):
+Use `connectBackground(whileConnected:)` for short sync windows (typical push-triggered worker flow):
 
 ```swift
-do {
-    try await client.connectBackground()
-} catch GMClientError.backgroundPollingExitedUncleanly {
-    // retry policy or diagnostics
+try await client.connectBackground {
+    let page = try? await client.listConversationsPage(count: 25, folder: .inbox)
+    // Compare with what was there last time.
 }
 ```
 

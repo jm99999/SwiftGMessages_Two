@@ -18,7 +18,17 @@ public actor GMHTTPClient {
         }
     }
 
+    /// What to do when a request fails without an answer from the server.
+    public enum RetryPolicy: Sendable {
+        case always
+        /// Only when the request certainly never left the device.
+        case onlyIfNotSent
+    }
+
     private var session: URLSession
+    /// The long poll gets its own session: it stays open for many minutes, so the ordinary limits
+    /// would cut it off.
+    private var streamSession: URLSession
     private let authData: AuthData
     private var proxyURL: URL?
 
@@ -26,25 +36,35 @@ public actor GMHTTPClient {
         self.authData = authData
         self.proxyURL = proxyURL
         self.session = Self.makeSession(proxyURL: proxyURL)
+        self.streamSession = Self.makeSession(proxyURL: proxyURL, forStream: true)
     }
 
     init(authData: AuthData, session: URLSession) {
         self.authData = authData
         self.proxyURL = nil
         self.session = session
+        self.streamSession = session
     }
 
     public func setProxy(_ url: URL?) {
         self.proxyURL = url
+        self.session.finishTasksAndInvalidate()
+        self.streamSession.invalidateAndCancel()
         self.session = Self.makeSession(proxyURL: url)
+        self.streamSession = Self.makeSession(proxyURL: url, forStream: true)
     }
 
     // MARK: - High-level helpers
 
-    private static func makeSession(proxyURL: URL?) -> URLSession {
+    private static func makeSession(proxyURL: URL?, forStream: Bool = false) -> URLSession {
         let config = URLSessionConfiguration.default
+        // For the stream this is the longest silence allowed; Google sends regular heartbeats.
         config.timeoutIntervalForRequest = 60
-        config.timeoutIntervalForResource = 300
+        config.timeoutIntervalForResource = forStream ? 60 * 60 : 300
+        // `AuthData` holds the cookies, and they are added to each request by hand.
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
 
         if let proxy = proxyURL {
             let host = proxy.host ?? ""
@@ -82,7 +102,9 @@ public actor GMHTTPClient {
         request: Request,
         response: Response.Type,
         accept: String = "*/*",
-        extraHeaders: [String: String] = [:]
+        extraHeaders: [String: String] = [:],
+        timeout: TimeInterval = 60,
+        retry: RetryPolicy = .always
     ) async throws -> Response {
         let body = try encode(request, encoding: encoding)
         let (data, http) = try await send(
@@ -91,7 +113,8 @@ public actor GMHTTPClient {
             contentType: encoding.contentType,
             accept: accept,
             body: body,
-            timeout: 60,
+            timeout: timeout,
+            retry: retry,
             extraHeaders: extraHeaders
         )
         return try decodeResponse(data, contentType: http.value(forHTTPHeaderField: "Content-Type"), as: response)
@@ -119,7 +142,7 @@ public actor GMHTTPClient {
         encoding: Encoding,
         request: Request,
         accept: String = "*/*",
-        timeout: TimeInterval = 30 * 60
+        timeout: TimeInterval = 60
     ) async throws -> (URLSession.AsyncBytes, HTTPURLResponse) {
         let body = try encode(request, encoding: encoding)
         let url = URL(string: url)!
@@ -133,7 +156,7 @@ public actor GMHTTPClient {
         )
         req.timeoutInterval = timeout
 
-        let (bytes, resp) = try await session.bytes(for: req)
+        let (bytes, resp) = try await streamSession.bytes(for: req)
         guard let http = resp as? HTTPURLResponse else {
             throw GMHTTPError.invalidResponse
         }
@@ -193,6 +216,7 @@ public actor GMHTTPClient {
         accept: String,
         body: Data,
         timeout: TimeInterval,
+        retry: RetryPolicy = .always,
         extraHeaders: [String: String] = [:]
     ) async throws -> (Data, HTTPURLResponse) {
         var req = await makeRequest(
@@ -214,7 +238,7 @@ public actor GMHTTPClient {
 
                 try await updateCookies(from: http)
 
-                if http.statusCode >= 500, attempt < 3 {
+                if http.statusCode >= 500, attempt < 3, retry == .always {
                     try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
                     continue
                 }
@@ -233,7 +257,9 @@ public actor GMHTTPClient {
                     throw GMHTTPError.httpError(statusCode: http.statusCode, body: data)
                 }
                 return (data, http)
-            } catch let error as URLError where attempt < 3 && error.code != .cancelled {
+            } catch let error as URLError
+                where attempt < 3 && error.code != .cancelled && (retry == .always || error.requestWasNeverSent)
+            {
                 try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
             }
         }
@@ -353,6 +379,19 @@ public actor GMHTTPClient {
             if cookie.value.isEmpty { continue }
             if let expires = cookie.expiresDate, expires <= Date() { continue }
             await authData.setCookie(cookie.name, value: cookie.value)
+        }
+    }
+}
+
+extension URLError {
+    /// The connection failed before anything could be sent.
+    public var requestWasNeverSent: Bool {
+        switch code {
+        case .notConnectedToInternet, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed,
+             .dataNotAllowed, .internationalRoamingOff, .secureConnectionFailed:
+            return true
+        default:
+            return false
         }
     }
 }

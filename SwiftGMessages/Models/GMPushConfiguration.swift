@@ -3,16 +3,10 @@ import Foundation
 import LibGM
 
 struct GMPushConfiguration: Codable, Equatable {
-    static let defaultBackgroundSyncIntervalMinutes = 15
-    static let minBackgroundSyncIntervalMinutes = 5
-    static let maxBackgroundSyncIntervalMinutes = 240
-
     var enabled: Bool
     var endpointURL: String
     var p256dh: String
     var auth: String
-    var backgroundSyncEnabled: Bool
-    var backgroundSyncIntervalMinutes: Int
     var lastRegisteredFingerprint: String?
     var lastRegisteredAt: Date?
 
@@ -21,8 +15,6 @@ struct GMPushConfiguration: Codable, Equatable {
         endpointURL: String = "",
         p256dh: String = "",
         auth: String = "",
-        backgroundSyncEnabled: Bool = false,
-        backgroundSyncIntervalMinutes: Int = GMPushConfiguration.defaultBackgroundSyncIntervalMinutes,
         lastRegisteredFingerprint: String? = nil,
         lastRegisteredAt: Date? = nil
     ) {
@@ -30,8 +22,6 @@ struct GMPushConfiguration: Codable, Equatable {
         self.endpointURL = endpointURL
         self.p256dh = p256dh
         self.auth = auth
-        self.backgroundSyncEnabled = backgroundSyncEnabled
-        self.backgroundSyncIntervalMinutes = backgroundSyncIntervalMinutes
         self.lastRegisteredFingerprint = lastRegisteredFingerprint
         self.lastRegisteredAt = lastRegisteredAt
         sanitize()
@@ -45,12 +35,6 @@ struct GMPushConfiguration: Codable, Equatable {
         endpointURL = endpointURL.trimmingCharacters(in: .whitespacesAndNewlines)
         p256dh = Self.compactBase64LikeString(p256dh)
         auth = Self.compactBase64LikeString(auth)
-        if backgroundSyncIntervalMinutes < Self.minBackgroundSyncIntervalMinutes {
-            backgroundSyncIntervalMinutes = Self.minBackgroundSyncIntervalMinutes
-        }
-        if backgroundSyncIntervalMinutes > Self.maxBackgroundSyncIntervalMinutes {
-            backgroundSyncIntervalMinutes = Self.maxBackgroundSyncIntervalMinutes
-        }
     }
 
     func sanitized() -> GMPushConfiguration {

@@ -286,7 +286,8 @@ High-value runtime events:
 
 - `GMClientError`:
   - `.notLoggedIn`
-  - `.backgroundPollingExitedUncleanly`
+  - `.loginRejected` (Google refused even a fresh token; only pairing again helps)
+  - `.pairingRejected` (the phone no longer accepts this pairing)
 - `PairingError` (Gaia/QR pairing-specific)
 - `GMHTTPError` (transport failures / non-2xx)
 - `MediaError` (media pipeline errors)

@@ -1,116 +1,100 @@
 import Foundation
 import GMCrypto
 import GMProto
+import os
 @preconcurrency import SwiftProtobuf
 
-fileprivate actor UnbufferedPulse {
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-
-    func signal() {
-        guard let entry = waiters.first else { return }
-        waiters.removeValue(forKey: entry.key)
-        entry.value.resume()
-    }
-
-    func wait() async {
-        let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                waiters[id] = cont
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
-        }
-    }
-
-    private func cancelWaiter(id: UUID) {
-        if let cont = waiters.removeValue(forKey: id) {
-            cont.resume()
-        }
-    }
-}
-
-fileprivate actor Resetter {
-    private var doneFlag = false
-    private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]
-
-    func wait() async {
-        if doneFlag {
-            return
-        }
-        let id = UUID()
-        await withTaskCancellationHandler {
-            await withCheckedContinuation { cont in
-                if doneFlag {
-                    cont.resume()
-                } else {
-                    waiters[id] = cont
-                }
-            }
-        } onCancel: {
-            Task { await self.cancelWaiter(id: id) }
-        }
-    }
-
-    func done() {
-        guard !doneFlag else { return }
-        doneFlag = true
-        let w = waiters
-        waiters.removeAll(keepingCapacity: true)
-        for (_, cont) in w {
-            cont.resume()
-        }
-    }
-
-    private func cancelWaiter(id: UUID) {
-        if let cont = waiters.removeValue(forKey: id) {
-            cont.resume()
-        }
-    }
-}
-
 /// Streaming long-poll connection (PBLite) for real-time message reception.
+///
+/// Each `start` opens a new *session* with its own generation number. Work left over from an earlier
+/// session checks that number after every `await`, so it can't disturb the session that replaced it.
 public actor LongPollConnection {
+    private static let log = Logger(
+        subsystem: Bundle.main.bundleIdentifier ?? "LibGM",
+        category: "longpoll"
+    )
+
     private let authData: AuthData
     private let httpClient: GMHTTPClient
     private let sessionHandler: SessionHandler
+    private let tokenRefresher: TokenRefresher
     private let configuration: GMClientConfiguration
+    private let timing: Timing
+
+    /// Delays between connection attempts, in seconds. Tests shorten them.
+    struct Timing: Sendable {
+        /// A stream that ends sooner than this never really worked.
+        var minimumStreamLife: Double = 5
+        var firstRetry: Double = 2
+        var retryStep: Double = 5
+        var longestRetry: Double = 60
+    }
 
     private weak var eventHandler: (any GMEventHandler)?
 
+    // MARK: Session state
+
     private var isConnected = false
+    private var generation: UInt64 = 0
+    /// Which `GMClient` connection attempt the current session belongs to.
+    private var sessionEpoch = 0
+    /// Attempts older than this were disconnected before they got as far as starting.
+    private var minimumEpoch = 0
+    /// A background session is short and reports problems only to its caller.
+    private var isBackgroundSession = false
     private var pollTask: Task<Void, Never>?
 
     private var listenRequestID: String = UUID().uuidString.lowercased()
     private var skipCount: Int = 0
     private var totalPayloadCountValue: UInt64 = 0
-    private var receivedDataPayload = false
 
     private var onFirstConnect: (@Sendable () async -> Void)?
-    private var didCallOnFirstConnect = false
-
     private var onPaired: (@Sendable (Authentication_PairedData) async -> Void)?
+    private var onRecoveryReconnect: (@Sendable () async -> Void)?
 
     private var didOpenStreamOnce = false
+    private var sessionError: Error?
+    private var lastOpenError: Error?
     private var firstConnectWaiters: [UUID: CheckedContinuation<Void, Error>] = [:]
 
-    // MARK: - Ditto Pinger / Health Checks (Go libgm parity)
+    /// The pause before the next attempt, kept so that it can be cut short.
+    private var retryPause: Task<Void, Never>?
+    private var lastStreamActivity = Date.distantPast
+
+    /// Data events in a row that didn't decrypt although they were addressed to this pairing.
+    private var decryptFailures = 0
+    private static let decryptFailureLimit = 20
+
+    /// How long the stream may be down before reopening it counts as a gap in which events may have
+    /// been missed.
+    private static let catchUpGap: TimeInterval = 60
+
+    // MARK: Phone liveness
 
     private static let defaultPingTimeout: TimeInterval = 60
     private static let shortPingTimeout: TimeInterval = 10
     private static let minPingInterval: TimeInterval = 30
-    private static let maxRepingTickerTime: TimeInterval = 64 * 60
+    private static let initialRecoveryInterval: TimeInterval = 60
+    private static let maxRecoveryInterval: TimeInterval = 64 * 60
+    /// Missed pings after which the phone is asked again to send its events.
+    private static let rearmAfterTimeouts = 2
+    /// Missed pings after which the whole connection is replaced.
+    private static let reconnectAfterTimeouts = 3
 
     private var pingerTask: Task<Void, Never>?
-    private var pingShortCircuit = UnbufferedPulse()
-
+    private var recoveryTask: Task<Void, Never>?
     private var firstPingDone = false
-    private var oldestPingTime: Date?
     private var lastPingTime: Date = .distantPast
-    private var pingFails: Int = 0
+    private var pingTimeouts = 0
+    private var pingSendFailures = 0
     private var notRespondingSent = false
+    /// These two outlive a session: a phone that stays off is reconnected less and less often.
+    private var recoveryInterval = initialRecoveryInterval
+    private var lastRecoveryReconnect: Date = .distantPast
 
     private var nextDataReceiveCheck: Date = .distantPast
+
+    // MARK: Deduplication
 
     private struct UpdateDedupItem {
         var id: String
@@ -120,22 +104,22 @@ public actor LongPollConnection {
     private var recentUpdates: [UpdateDedupItem] = Array(repeating: UpdateDedupItem(id: "", hash: Data()), count: 8)
     private var recentUpdatesPtr: Int = 0
 
-    private var pingIDCounter: UInt64 = 0
-
-    public init(
+    init(
         authData: AuthData,
         httpClient: GMHTTPClient,
         sessionHandler: SessionHandler,
+        tokenRefresher: TokenRefresher,
         configuration: GMClientConfiguration = .default,
-        eventHandler: (any GMEventHandler)?,
-        onPaired: (@Sendable (Authentication_PairedData) async -> Void)? = nil
+        timing: Timing = Timing(),
+        eventHandler: (any GMEventHandler)?
     ) {
         self.authData = authData
         self.httpClient = httpClient
         self.sessionHandler = sessionHandler
+        self.tokenRefresher = tokenRefresher
         self.configuration = configuration
+        self.timing = timing
         self.eventHandler = eventHandler
-        self.onPaired = onPaired
     }
 
     public enum LongPollConnectionError: Error, LocalizedError {
@@ -157,6 +141,11 @@ public actor LongPollConnection {
         self.onPaired = cb
     }
 
+    /// Called when the phone has ignored several pings and only a new connection may help.
+    func setOnRecoveryReconnect(_ cb: (@Sendable () async -> Void)?) {
+        self.onRecoveryReconnect = cb
+    }
+
     public var connected: Bool {
         isConnected
     }
@@ -171,269 +160,319 @@ public actor LongPollConnection {
         totalPayloadCountValue
     }
 
-    /// Whether any parsed payload since the latest `start()` contained `data`.
-    var hasReceivedDataPayload: Bool {
-        receivedDataPayload
-    }
+    // MARK: - Starting and Stopping
 
-    public func start(onFirstConnect: (@Sendable () async -> Void)? = nil) async throws {
+    /// Start a session. Does nothing if one is already running.
+    /// - Parameter epoch: The caller's connection attempt; see `stop(before:)`.
+    func start(
+        epoch: Int,
+        background: Bool = false,
+        onFirstConnect: (@Sendable () async -> Void)? = nil
+    ) throws {
+        guard epoch >= minimumEpoch else { throw CancellationError() }
         guard !isConnected else { return }
+
+        generation &+= 1
+        let session = generation
         isConnected = true
+        sessionEpoch = epoch
+        isBackgroundSession = background
+        sessionError = nil
+        lastOpenError = nil
         listenRequestID = UUID().uuidString.lowercased()
         skipCount = 0
         totalPayloadCountValue = 0
-        receivedDataPayload = false
+        decryptFailures = 0
         self.onFirstConnect = onFirstConnect
-        didCallOnFirstConnect = false
         didOpenStreamOnce = false
+        lastStreamActivity = Date()
 
-        // Match Go libgm: reset pinger state when starting a new long-poll session.
         firstPingDone = false
-        oldestPingTime = nil
         lastPingTime = .distantPast
-        pingFails = 0
+        pingTimeouts = 0
+        pingSendFailures = 0
         notRespondingSent = false
-        pingShortCircuit = UnbufferedPulse()
 
-        if pingerTask == nil {
+        if !background {
             pingerTask = Task { [weak self] in
-                guard let self else { return }
-                await self.dittoPingerLoop()
+                await self?.pingerLoop(session)
             }
         }
-
         pollTask = Task { [weak self] in
-            guard let self else { return }
-            await self.pollLoop()
+            await self?.pollLoop(session)
         }
     }
 
-    public func stop() async {
+    /// Stop the current session, and refuse attempts older than `epoch` that haven't started yet.
+    func stop(before epoch: Int) async {
+        minimumEpoch = max(minimumEpoch, epoch)
+        guard sessionEpoch < epoch || !isConnected else { return }
+        await endSession(error: nil)
+    }
+
+    /// Stop the current session if it belongs to the given attempt.
+    func stopSession(epoch: Int) async {
+        guard sessionEpoch == epoch else { return }
+        await endSession(error: nil)
+    }
+
+    private func endSession(error: Error?) async {
+        generation &+= 1
         isConnected = false
+        sessionError = error
         pollTask?.cancel()
         pollTask = nil
+        retryPause?.cancel()
+        retryPause = nil
         pingerTask?.cancel()
         pingerTask = nil
-        failFirstConnectWaiters(error: CancellationError())
-        await sessionHandler.cancelAllResponseWaiters()
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        onFirstConnect = nil
+
+        let waiters = firstConnectWaiters
+        firstConnectWaiters.removeAll()
+        for (_, cont) in waiters {
+            cont.resume(throwing: error ?? CancellationError())
+        }
+        await sessionHandler.cancelAllResponseWaiters(error: error ?? SessionHandler.SessionError.connectionClosed)
+    }
+
+    private func isCurrent(_ session: UInt64) -> Bool {
+        isConnected && generation == session && !Task.isCancelled
+    }
+
+    /// If the connection is waiting before its next attempt, try again now.
+    func retryNow() {
+        retryPause?.cancel()
     }
 
     public func waitForFirstConnect(timeout: TimeInterval = 15) async throws {
-        if didOpenStreamOnce {
-            return
+        if didOpenStreamOnce { return }
+        guard isConnected else { throw sessionError ?? CancellationError() }
+
+        let id = UUID()
+        let timer = Task { [weak self] in
+            try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
+            await self?.timeOutFirstConnectWaiter(id)
         }
-        try await withCheckedThrowingContinuation { cont in
-            let id = UUID()
-            firstConnectWaiters[id] = cont
-            if timeout > 0 {
-                Task { [weak self] in
-                    try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                    await self?.timeoutFirstConnectWaiter(id: id)
-                }
+        defer { timer.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                firstConnectWaiters[id] = cont
+            }
+        } onCancel: {
+            Task { [weak self] in
+                await self?.failFirstConnectWaiter(id, error: CancellationError())
             }
         }
     }
 
-    private func timeoutFirstConnectWaiter(id: UUID) {
-        guard let cont = firstConnectWaiters.removeValue(forKey: id) else { return }
-        cont.resume(throwing: LongPollConnectionError.firstConnectTimeout)
+    private func timeOutFirstConnectWaiter(_ id: UUID) {
+        failFirstConnectWaiter(id, error: lastOpenError ?? LongPollConnectionError.firstConnectTimeout)
     }
 
-    private func resolveFirstConnectWaiters() {
+    private func failFirstConnectWaiter(_ id: UUID, error: Error) {
+        firstConnectWaiters.removeValue(forKey: id)?.resume(throwing: error)
+    }
+
+    private func streamDidOpen(_ session: UInt64) {
+        guard !didOpenStreamOnce else { return }
         didOpenStreamOnce = true
         let waiters = firstConnectWaiters
-        firstConnectWaiters.removeAll(keepingCapacity: true)
+        firstConnectWaiters.removeAll()
         for (_, cont) in waiters {
             cont.resume()
         }
-    }
-
-    private func failFirstConnectWaiters(error: Error) {
-        let waiters = firstConnectWaiters
-        firstConnectWaiters.removeAll(keepingCapacity: true)
-        for (_, cont) in waiters {
-            cont.resume(throwing: error)
+        if let callback = onFirstConnect {
+            onFirstConnect = nil
+            Task { await callback() }
         }
     }
 
     // MARK: - Poll Loop
 
-    private func pollLoop() async {
-        var errorCount = 0
-        while isConnected && !Task.isCancelled {
+    private func pollLoop(_ session: UInt64) async {
+        var failures = 0
+        var announcedProblem = false
+        var didForceTokenRefresh = false
+        var hadStream = false
+
+        while isCurrent(session) {
+            var openedAt: Date?
             do {
-                do {
-                    try await refreshAuthTokenIfNeeded()
-                } catch {
-                    if !Self.isTemporaryRefreshError(error) {
-                        isConnected = false
-                        failFirstConnectWaiters(error: error)
-                        await sessionHandler.cancelAllResponseWaiters(error: error)
-                        await emitEvent(.listenFatalError(error))
-                        return
-                    }
-                    throw error
-                }
+                try await tokenRefresher.ensureFresh()
+                guard isCurrent(session) else { return }
 
                 // Go libgm uses the clients6 hostname for the streaming long poll when "HasCookies" is true.
                 // In QR mode, "HasCookies" is also true, so this will typically choose the Google host.
                 let useGoogleHost = await authData.shouldUseGoogleHost
-                let url = useGoogleHost ? GMConstants.receiveMessagesURLGoogle : GMConstants.receiveMessagesURL
-
-                var req = Client_ReceiveMessagesRequest()
-                var auth = Authentication_AuthMessage()
-                auth.requestID = listenRequestID
-                if let token = await authData.tachyonAuthToken {
-                    auth.tachyonAuthToken = token
-                }
-                auth.network = await authData.authNetwork
-                auth.configVersion = GMConstants.makeConfigVersion()
-                req.auth = auth
-
-                var unk2 = Client_ReceiveMessagesRequest.UnknownEmptyObject2()
-                unk2.unknown = Client_ReceiveMessagesRequest.UnknownEmptyObject1()
-                req.unknown = unk2
-
-                let (bytes, http) = try await httpClient.openStream(
-                    url: url,
+                let request = await makeReceiveRequest()
+                guard isCurrent(session) else { return }
+                let (bytes, _) = try await httpClient.openStream(
+                    url: useGoogleHost ? GMConstants.receiveMessagesURLGoogle : GMConstants.receiveMessagesURL,
                     encoding: .pblite,
-                    request: req,
-                    accept: "*/*",
-                    timeout: 30 * 60
+                    request: request
                 )
+                guard isCurrent(session) else { return }
 
-                if !didOpenStreamOnce {
-                    resolveFirstConnectWaiters()
-                }
-
-                if errorCount > 0 {
-                    errorCount = 0
+                openedAt = Date()
+                didForceTokenRefresh = false
+                streamDidOpen(session)
+                if announcedProblem {
+                    announcedProblem = false
                     await emitEvent(.listenRecovered)
                 }
-
-                if !didCallOnFirstConnect, let cb = onFirstConnect {
-                    didCallOnFirstConnect = true
-                    Task { await cb() }
+                if hadStream, Date().timeIntervalSince(lastStreamActivity) > Self.catchUpGap {
+                    // Events the phone sent while the stream was down may not be delivered again.
+                    requestMissedUpdates()
                 }
+                hadStream = true
+                lastStreamActivity = Date()
 
-                try await readLongPoll(bytes: bytes, statusCode: http.statusCode)
+                try await readStream(bytes, session: session)
+                guard isCurrent(session) else { return }
+                lastStreamActivity = Date()
             } catch {
-                if !isConnected || Task.isCancelled { return }
-                if Self.isFatalListenError(error) {
-                    isConnected = false
-                    failFirstConnectWaiters(error: error)
-                    await sessionHandler.cancelAllResponseWaiters(error: error)
-                    await emitEvent(.listenFatalError(error))
+                guard isCurrent(session) else { return }
+
+                if (error as? GMClientError) == .loginRejected {
+                    await finish(session, error: error)
                     return
                 }
-                errorCount += 1
-                await emitEvent(.listenTemporaryError(error))
-                let sleepSeconds = min(5 * (errorCount + 1), 60)
-                try? await Task.sleep(nanoseconds: UInt64(sleepSeconds) * 1_000_000_000)
+                if openedAt == nil, TokenRefresher.isRejected(error) {
+                    // An expired token looks the same as a revoked login. A new token tells them apart.
+                    guard !didForceTokenRefresh else {
+                        await finish(session, error: GMClientError.loginRejected)
+                        return
+                    }
+                    didForceTokenRefresh = true
+                    do {
+                        try await tokenRefresher.refresh()
+                        continue
+                    } catch {
+                        guard isCurrent(session) else { return }
+                        if TokenRefresher.isRejected(error) {
+                            await finish(session, error: GMClientError.loginRejected)
+                            return
+                        }
+                    }
+                }
+                Self.log.info("Long poll ended: \(error.localizedDescription, privacy: .public)")
+
+                if openedAt == nil {
+                    failures += 1
+                    lastOpenError = error
+                    if failures > 1, !announcedProblem, !isBackgroundSession {
+                        announcedProblem = true
+                        await emitEvent(.listenTemporaryError(error))
+                    }
+                }
             }
+
+            guard isCurrent(session) else { return }
+            if let openedAt {
+                // Streams end routinely, so open the next one straight away, unless this one never
+                // really worked.
+                if Date().timeIntervalSince(openedAt) >= timing.minimumStreamLife {
+                    failures = 0
+                    continue
+                }
+                failures += 1
+            }
+            let seconds = failures <= 1
+                ? timing.firstRetry
+                : min(Double(failures + 1) * timing.retryStep, timing.longestRetry)
+            let pause = Task<Void, Never> { try? await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000)) }
+            retryPause = pause
+            await pause.value
         }
+    }
+
+    /// End a session that can't continue, and say why.
+    private func finish(_ session: UInt64, error: Error) async {
+        guard generation == session else { return }
+        let background = isBackgroundSession
+        await endSession(error: error)
+        if !background {
+            await emitEvent(.listenFatalError(error))
+        }
+    }
+
+    private func makeReceiveRequest() async -> Client_ReceiveMessagesRequest {
+        var auth = Authentication_AuthMessage()
+        auth.requestID = listenRequestID
+        if let token = await authData.tachyonAuthToken {
+            auth.tachyonAuthToken = token
+        }
+        auth.network = await authData.authNetwork
+        auth.configVersion = GMConstants.makeConfigVersion()
+
+        var unknown = Client_ReceiveMessagesRequest.UnknownEmptyObject2()
+        unknown.unknown = Client_ReceiveMessagesRequest.UnknownEmptyObject1()
+
+        var request = Client_ReceiveMessagesRequest()
+        request.auth = auth
+        request.unknown = unknown
+        return request
     }
 
     // MARK: - Stream Parsing
 
-    private func readLongPoll(bytes: URLSession.AsyncBytes, statusCode: Int) async throws {
-        if !(200...299).contains(statusCode) {
-            throw GMHTTPError.httpError(statusCode: statusCode, body: nil)
-        }
-
-        var it = bytes.makeAsyncIterator()
-
-        guard let b0 = try await it.next(), let b1 = try await it.next() else {
-            throw GMHTTPError.invalidResponse
-        }
-        // Stream is wrapped in a nested JSON array: `[[ <msg1>, <msg2>, ... ]]`.
-        guard b0 == UInt8(ascii: "["), b1 == UInt8(ascii: "[") else {
-            throw GMHTTPError.invalidResponse
-        }
-
-        var accumulated = Data()
-        accumulated.reserveCapacity(256 * 1024)
-
-        while isConnected && !Task.isCancelled {
-            guard let b = try await it.next() else {
-                // EOF
-                return
-            }
-
-            if accumulated.isEmpty {
-                if b == UInt8(ascii: ",") {
-                    continue
-                }
-                if b == UInt8(ascii: "]") {
-                    // Stream end marker: `]]`, then EOF.
-                    guard let b2 = try await it.next() else { return }
-                    if b2 == UInt8(ascii: "]") {
-                        return
-                    }
-                    // Unexpected; treat as part of a message.
-                    accumulated.append(b)
-                    accumulated.append(b2)
-                    continue
-                }
-            }
-
-            accumulated.append(b)
-
-            if b != UInt8(ascii: "]") {
+    private func readStream(_ bytes: URLSession.AsyncBytes, session: UInt64) async throws {
+        var splitter = PBLiteStreamSplitter()
+        for try await byte in bytes {
+            switch try splitter.append(byte) {
+            case .needMore:
                 continue
-            }
-
-            if accumulated.count > 10 * 1024 * 1024 {
-                throw GMHTTPError.invalidResponse
-            }
-
-            do {
-                let obj = try JSONSerialization.jsonObject(with: accumulated, options: [])
-                // We have a complete JSON value; clear the buffer to stay in sync even
-                // if protobuf decoding fails.
-                accumulated.removeAll(keepingCapacity: true)
+            case .end:
+                return
+            case .message(let data):
+                guard isCurrent(session) else { return }
+                lastStreamActivity = Date()
+                let payload: Rpc_LongPollingPayload
                 do {
-                    let payload = try PBLite.unmarshal(obj, as: Rpc_LongPollingPayload.self)
-                    try await handleLongPollPayload(payload)
+                    payload = try PBLite.unmarshal(data, as: Rpc_LongPollingPayload.self)
                 } catch {
-                    await emitEvent(.listenTemporaryError(error))
+                    Self.log.error("Undecodable stream message: \(String(describing: type(of: error)), privacy: .public)")
+                    continue
                 }
-            } catch {
-                // Most commonly an incomplete JSON chunk; keep reading.
+                await handleLongPollPayload(payload, session: session)
+                guard isCurrent(session) else { return }
             }
         }
     }
 
-    private func handleLongPollPayload(_ payload: Rpc_LongPollingPayload) async throws {
+    private func handleLongPollPayload(_ payload: Rpc_LongPollingPayload, session: UInt64) async {
         totalPayloadCountValue &+= 1
         if payload.hasData {
-            receivedDataPayload = true
-            try await handleIncomingRPC(payload.data)
-            return
-        }
-        if payload.hasAck {
-            let c = Int(payload.ack.count)
-            if c > 0 {
-                skipCount = c
-            }
-            return
+            await handleIncomingRPC(payload.data, session: session)
+        } else if payload.hasAck {
+            skipCount = Int(payload.ack.count)
         }
         // startRead/heartbeat: ignore
     }
 
     // MARK: - Incoming Message Handling
 
-    private func handleIncomingRPC(_ raw: Rpc_IncomingRPCMessage) async throws {
-        switch raw.bugleRoute {
-        case .pairEvent:
-            try await handlePairEvent(raw)
-        case .gaiaEvent:
-            // Not implemented yet (events are rare and mostly used during Gaia pairing).
-            break
-        case .dataEvent:
-            try await handleDataEvent(raw)
-        default:
-            break
+    private func handleIncomingRPC(_ raw: Rpc_IncomingRPCMessage, session: UInt64) async {
+        // Acknowledge everything, readable or not, or Google delivers it again on every connection.
+        if !raw.responseID.isEmpty {
+            await sessionHandler.queueMessageAck(raw.responseID)
+        }
+        guard isCurrent(session) else { return }
+        do {
+            switch raw.bugleRoute {
+            case .pairEvent:
+                try await handlePairEvent(raw)
+            case .dataEvent:
+                try await handleDataEvent(raw, session: session)
+            default:
+                // Gaia events are rare and mostly used during Gaia pairing.
+                break
+            }
+        } catch {
+            Self.log.error("Undecodable event: \(String(describing: error), privacy: .private)")
         }
     }
 
@@ -461,19 +500,40 @@ public actor LongPollConnection {
         }
     }
 
-    private func handleDataEvent(_ raw: Rpc_IncomingRPCMessage) async throws {
-        await sessionHandler.queueMessageAck(raw.responseID)
+    private func decrypt(_ data: Data, raw: Rpc_IncomingRPCMessage, session: UInt64) async throws -> Data {
+        do {
+            let decrypted = try await authData.requestCrypto.decrypt(data)
+            decryptFailures = 0
+            return decrypted
+        } catch CryptoError.hmacMismatch {
+            guard isCurrent(session) else { throw CancellationError() }
+            if skipCount > 0 {
+                // Backlog from before this pairing can't be read. That is expected.
+                skipCount -= 1
+            } else if await isAddressedToThisPairing(raw) {
+                decryptFailures += 1
+                if decryptFailures == Self.decryptFailureLimit {
+                    await finish(session, error: GMClientError.pairingRejected)
+                }
+            }
+            throw CryptoError.hmacMismatch
+        }
+    }
 
+    private func isAddressedToThisPairing(_ raw: Rpc_IncomingRPCMessage) async -> Bool {
+        let browser = await authData.browser?.sourceID
+        let mobile = await authData.mobile?.sourceID
+        return raw.browser.sourceID == browser && raw.mobile.sourceID == mobile
+    }
+
+    private func handleDataEvent(_ raw: Rpc_IncomingRPCMessage, session: UInt64) async throws {
         let msg = try Rpc_RPCMessageData(serializedBytes: raw.messageData)
 
-        // Decrypt payload bytes if present.
-        var decryptedPayload: Data? = nil
+        var decryptedPayload: Data?
         if !msg.encryptedData.isEmpty {
-            let crypto = await authData.requestCrypto
-            decryptedPayload = try crypto.decrypt(msg.encryptedData)
+            decryptedPayload = try await decrypt(msg.encryptedData, raw: raw, session: session)
         } else if !msg.encryptedData2.isEmpty {
-            let crypto = await authData.requestCrypto
-            let decrypted = try crypto.decrypt(msg.encryptedData2)
+            let decrypted = try await decrypt(msg.encryptedData2, raw: raw, session: session)
             decryptedPayload = decrypted
 
             // Hack: emit a fake account change event on startup (matches Go libgm behavior).
@@ -483,20 +543,24 @@ public actor LongPollConnection {
             {
                 await emitEvent(.accountChange(container.accountChange, isFake: true))
             }
-        } else if !msg.unencryptedData.isEmpty {
-            decryptedPayload = msg.unencryptedData
         }
 
         let incoming = SessionHandler.IncomingDataEvent(incoming: raw, message: msg, decryptedData: decryptedPayload)
-
         if await sessionHandler.receiveResponse(incoming) {
+            // Pings report their own answers.
+            if msg.action != .notifyDittoActivity {
+                await phoneShowedLife(session)
+            }
             return
         }
+        guard isCurrent(session) else { return }
 
         var isOld = false
         if skipCount > 0 {
             skipCount -= 1
             isOld = true
+        } else {
+            await phoneShowedLife(session)
         }
 
         // Most unsolicited data comes through GET_UPDATES.
@@ -508,6 +572,7 @@ public actor LongPollConnection {
     private func handleGetUpdates(incoming: SessionHandler.IncomingDataEvent, isOld: Bool) async throws {
         // Special-case logged out marker (matches Go libgm hack).
         if incoming.decryptedData == nil && incoming.message.unencryptedData == Data([0x72, 0x00]) {
+            await sessionHandler.sendAckRequest()
             await emitEvent(.gaiaLoggedOut)
             return
         }
@@ -521,7 +586,7 @@ public actor LongPollConnection {
         }
 
         let contentHash = Data(SHA256.hash(data: payload))
-        let updates = try Events_UpdateEvents(serializedBytes: payload)
+        let updates = try Events_UpdateEvents(serializedBytes: payload).fillingMissingIDs()
         switch updates.event {
         case .userAlertEvent(let alert):
             if !isOld {
@@ -533,10 +598,9 @@ public actor LongPollConnection {
         case .settingsEvent(let settings):
             await emitEvent(.settings(settings))
         case .browserPresenceCheckEvent:
-            do {
-                try await sessionHandler.sendRequestNoWait(action: .ackBrowserPresence)
-            } catch {
-                await emitEvent(.listenTemporaryError(error))
+            // In its own task, so a slow request can't hold up the messages behind it.
+            Task { [sessionHandler] in
+                try? await sessionHandler.sendRequestNoWait(action: .ackBrowserPresence)
             }
         case .conversationEvent(let evt):
             for conv in evt.data {
@@ -586,50 +650,55 @@ public actor LongPollConnection {
     // MARK: - No-Data Checks (Go libgm parity)
 
     func bumpNextDataReceiveCheck(after: TimeInterval) {
-        let now = Date()
-        let target = now.addingTimeInterval(after)
-        if nextDataReceiveCheck < target {
-            nextDataReceiveCheck = target
+        nextDataReceiveCheck = max(nextDataReceiveCheck, Date().addingTimeInterval(after))
+    }
+
+    /// Ask the phone to send its current state again.
+    private func requestMissedUpdates() {
+        Task { [weak self, sessionHandler] in
+            await self?.emitEvent(.noDataReceived)
+            try? await sessionHandler.requestUpdates(newSession: false)
         }
     }
 
-    private func shouldDoDataReceiveCheck() -> Bool {
-        let now = Date()
-        if now >= nextDataReceiveCheck {
-            nextDataReceiveCheck = now.addingTimeInterval(configuration.stalledDataInterval)
-            return true
-        }
-        return false
-    }
+    // MARK: - Phone Liveness
+    //
+    // Ported from Go libgm:
+    //   - ping every minute, and at once when a request the user is waiting for is slow
+    //   - when a ping goes unanswered, ping again at growing intervals; then ask the phone to send
+    //     its events again, and then replace the connection
+    //   - report the phone as not responding after the first ping of a session fails, or after
+    //     several fail in a row: phones doze, so a single missed ping is normal
+    //   - anything at all from the phone counts as an answer
 
+    /// A request the user is waiting for is slow: find out now whether the phone is there.
     func shortCircuitPing() async {
-        await pingShortCircuit.signal()
-    }
-
-    private func handleNoRecentUpdates() async {
-        await emitEvent(.noDataReceived)
-        do {
-            let sid = await sessionHandler.currentSessionID
-            try await sessionHandler.sendRequestNoWait(
-                action: .getUpdates,
-                requestID: sid,
-                omitTTL: true
-            )
-        } catch {
-            // Best-effort, matches Go libgm behavior (log-only).
+        guard isConnected else { return }
+        if recoveryTask != nil {
+            if !notRespondingSent, pingTimeouts >= configuration.pingAlertTimeoutCount {
+                notRespondingSent = true
+                await emitEvent(.phoneNotResponding)
+            }
+            return
         }
+        ping(generation, timeout: Self.shortPingTimeout)
     }
 
-    // MARK: - Ditto Pinger (Go libgm parity)
+    private func pingerLoop(_ session: UInt64) async {
+        while isCurrent(session) {
+            do {
+                try await Task.sleep(nanoseconds: UInt64(configuration.pingInterval * 1_000_000_000))
+            } catch { return }
+            guard isCurrent(session) else { return }
 
-    private enum PingTrigger: Sendable {
-        case normal
-        case shortCircuit
-    }
-
-    private func nextPingID() -> UInt64 {
-        pingIDCounter &+= 1
-        return pingIDCounter
+            if recoveryTask == nil, await shouldPingPhone(), isCurrent(session) {
+                ping(session, timeout: Self.defaultPingTimeout)
+            }
+            if Date() >= nextDataReceiveCheck {
+                nextDataReceiveCheck = Date().addingTimeInterval(configuration.stalledDataInterval)
+                requestMissedUpdates()
+            }
+        }
     }
 
     private func shouldPingPhone() async -> Bool {
@@ -639,353 +708,93 @@ public actor LongPollConnection {
         return hasToken && hasBrowser && useGoogleHost
     }
 
-    private func dittoPingerLoop() async {
-        var lastDataReceiveCheck = Date.distantPast
-
-        while isConnected && !Task.isCancelled {
-            let interval = configuration.pingInterval
-            let trigger = await withTaskGroup(of: PingTrigger.self) { group in
-                group.addTask {
-                    do {
-                        try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-                    } catch {
-                        return .shortCircuit
-                    }
-                    return .normal
-                }
-                group.addTask { [pingShortCircuit] in
-                    await pingShortCircuit.wait()
-                    return .shortCircuit
-                }
-                let first = await group.next() ?? .normal
-                group.cancelAll()
-                return first
-            }
-
-            if !isConnected || Task.isCancelled {
-                return
-            }
-
-            let pingStart = Date()
-            let pingID = nextPingID()
-
-            switch trigger {
-            case .shortCircuit:
-                await ping(pingID: pingID, timeout: Self.shortPingTimeout, timeoutCount: 0, resetter: Resetter())
-            case .normal:
-                await ping(pingID: pingID, timeout: Self.defaultPingTimeout, timeoutCount: 0, resetter: Resetter())
-            }
-
-            if !isConnected || Task.isCancelled {
-                return
-            }
-
-            if shouldDoDataReceiveCheck() {
-                Task { [weak self] in
-                    guard let self else { return }
-                    await self.handleNoRecentUpdates()
-                }
-                lastDataReceiveCheck = Date()
-            } else {
-                let elapsed = Date().timeIntervalSince(pingStart)
-                if elapsed > 5 * 60 || (elapsed > 60 && Date().timeIntervalSince(lastDataReceiveCheck) > 30 * 60) {
-                    Task { [weak self] in
-                        guard let self else { return }
-                        await self.handleNoRecentUpdates()
-                    }
-                    lastDataReceiveCheck = Date()
-                }
+    private func ping(_ session: UInt64, timeout: TimeInterval) {
+        guard Date().timeIntervalSince(lastPingTime) >= Self.minPingInterval else { return }
+        lastPingTime = Date()
+        // The answer is awaited in a separate task, so the loop keeps running its other checks.
+        Task { [weak self, sessionHandler] in
+            do {
+                try await sessionHandler.pingPhone(timeout: timeout)
+                await self?.phoneShowedLife(session)
+            } catch SessionHandler.SessionError.phoneNotResponding {
+                await self?.pingTimedOut(session)
+            } catch SessionHandler.SessionError.accountChanged {
+                await self?.phoneShowedLife(session)
+            } catch SessionHandler.SessionError.connectionClosed {
+            } catch is CancellationError {
+            } catch {
+                await self?.pingFailedToSend(session, error: error)
             }
         }
     }
 
-    private func ping(pingID: UInt64, timeout: TimeInterval, timeoutCount: Int, resetter: Resetter) async {
-        guard await shouldPingPhone() else { return }
-
-        let now = Date()
-        if now.timeIntervalSince(lastPingTime) < Self.minPingInterval {
-            return
-        }
-        lastPingTime = now
-        if oldestPingTime == nil {
-            oldestPingTime = now
-        }
-
-        var request = Client_NotifyDittoActivityRequest()
-        request.success = true
-
-        let pingTask = Task { [sessionHandler] () throws -> Void in
-            let _: Client_NotifyDittoActivityResponse = try await sessionHandler.sendRequest(
-                action: .notifyDittoActivity,
-                payload: request
-            )
-        }
-
-        if timeoutCount == 0 {
-            await waitForPingResponse(
-                pingID: pingID,
-                start: now,
-                timeout: timeout,
-                timeoutCount: timeoutCount,
-                pingTask: pingTask,
-                resetter: resetter
-            )
-        } else {
-            Task { [weak self] in
-                guard let self else { return }
-                await self.waitForPingResponse(
-                    pingID: pingID,
-                    start: now,
-                    timeout: timeout,
-                    timeoutCount: timeoutCount,
-                    pingTask: pingTask,
-                    resetter: resetter
-                )
-            }
-        }
+    private func pingFailedToSend(_ session: UInt64, error: Error) async {
+        guard isCurrent(session) else { return }
+        pingSendFailures += 1
+        await emitEvent(.pingFailed(error: error, count: pingSendFailures))
     }
 
-    private enum PingWaitResult: Sendable {
-        case responded
-        case failed(Error)
-        case timedOut
-        case shortCircuit
-        case reset
-        case cancelled
-    }
-
-    private func waitForPingResponse(
-        pingID: UInt64,
-        start: Date,
-        timeout: TimeInterval,
-        timeoutCount: Int,
-        pingTask: Task<Void, Error>,
-        resetter: Resetter
-    ) async {
-        let first = await withTaskGroup(of: PingWaitResult.self) { group in
-            group.addTask {
-                do {
-                    try await pingTask.value
-                    return .responded
-                } catch {
-                    if error is CancellationError {
-                        return .cancelled
-                    }
-                    return .failed(error)
-                }
-            }
-            if timeout > 0 {
-                group.addTask {
-                    do {
-                        try await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                        return .timedOut
-                    } catch {
-                        return .cancelled
-                    }
-                }
-            }
-            group.addTask { [resetter] in
-                await resetter.wait()
-                return .reset
-            }
-            let res = await group.next() ?? .cancelled
-            group.cancelAll()
-            return res
-        }
-
-        switch first {
-        case .responded:
-            await onPingRespond(pingID: pingID, duration: Date().timeIntervalSince(start), resetter: resetter)
-            return
-        case .failed(let error):
-            pingFails += 1
-            await emitEvent(.pingFailed(error: error, count: pingFails))
-            return
-        case .reset, .cancelled:
-            return
-        case .shortCircuit:
-            return
-        case .timedOut:
-            await onPingTimeout(
-                pingID: pingID,
-                sendNotResponding: timeout == Self.shortPingTimeout || timeoutCount >= configuration.pingAlertTimeoutCount
-            )
-        }
-
-        var repingTickerTime: TimeInterval = 60
-        let doRepingTicker = timeoutCount == 0
-        var localTimeoutCount = timeoutCount
-
-        while isConnected && !Task.isCancelled {
-            localTimeoutCount += 1
-
-            let next = await withTaskGroup(of: PingWaitResult.self) { group in
-                group.addTask {
-                    do {
-                        try await pingTask.value
-                        return .responded
-                    } catch {
-                        if error is CancellationError {
-                            return .cancelled
-                        }
-                        return .failed(error)
-                    }
-                }
-                group.addTask { [resetter] in
-                    await resetter.wait()
-                    return Task.isCancelled ? .cancelled : .reset
-                }
-                group.addTask { [pingShortCircuit] in
-                    await pingShortCircuit.wait()
-                    return Task.isCancelled ? .cancelled : .shortCircuit
-                }
-                if doRepingTicker {
-                    let sleepFor = repingTickerTime
-                    group.addTask {
-                        do {
-                            try await Task.sleep(nanoseconds: UInt64(sleepFor * 1_000_000_000))
-                            return .timedOut
-                        } catch {
-                            return .cancelled
-                        }
-                    }
-                }
-                let res = await group.next() ?? .cancelled
-                group.cancelAll()
-                return res
-            }
-
-            switch next {
-            case .responded:
-                await onPingRespond(pingID: pingID, duration: Date().timeIntervalSince(start), resetter: resetter)
-                return
-            case .failed(let error):
-                pingFails += 1
-                await emitEvent(.pingFailed(error: error, count: pingFails))
-                return
-            case .reset, .cancelled:
-                return
-            case .shortCircuit:
-                if !notRespondingSent {
-                    notRespondingSent = true
-                    await emitEvent(.phoneNotResponding)
-                }
-                continue
-            case .timedOut:
-                guard doRepingTicker else {
-                    continue
-                }
-                if repingTickerTime < Self.maxRepingTickerTime {
-                    repingTickerTime = min(repingTickerTime * 2, Self.maxRepingTickerTime)
-                }
-                let subPingID = nextPingID()
-                await ping(
-                    pingID: subPingID,
-                    timeout: Self.defaultPingTimeout,
-                    timeoutCount: localTimeoutCount,
-                    resetter: resetter
-                )
-                continue
-            }
-        }
-    }
-
-    private func onPingRespond(pingID: UInt64, duration: TimeInterval, resetter: Resetter) async {
-        if notRespondingSent || pingFails > 0 {
-            await emitEvent(.phoneRespondingAgain)
-        }
-
-        oldestPingTime = nil
-        notRespondingSent = false
-        pingFails = 0
-        firstPingDone = true
-        await resetter.done()
-    }
-
-    private func onPingTimeout(pingID: UInt64, sendNotResponding: Bool) async {
-        if (!firstPingDone || sendNotResponding) && !notRespondingSent {
+    private func pingTimedOut(_ session: UInt64) async {
+        guard isCurrent(session) else { return }
+        pingTimeouts += 1
+        if !notRespondingSent, !firstPingDone || pingTimeouts >= configuration.pingAlertTimeoutCount {
             notRespondingSent = true
             await emitEvent(.phoneNotResponding)
+            guard isCurrent(session) else { return }
+        }
+        if recoveryTask == nil, !isBackgroundSession {
+            recoveryTask = Task { [weak self] in
+                await self?.recoveryLoop(session)
+            }
         }
     }
 
-    // MARK: - Token Refresh
-
-    private func refreshAuthTokenIfNeeded() async throws {
-        guard let browser = await authData.browser else { return }
-        guard await authData.needsTokenRefresh else { return }
-
-        let requestID = UUID().uuidString.lowercased()
-        let timestamp = Int64(Date().timeIntervalSince1970 * 1_000_000) // microseconds
-
-        var auth = Authentication_AuthMessage()
-        auth.requestID = requestID
-        if let token = await authData.tachyonAuthToken {
-            auth.tachyonAuthToken = token
+    private func phoneShowedLife(_ session: UInt64) async {
+        guard isCurrent(session) else { return }
+        let wasFailing = notRespondingSent || pingTimeouts > 0 || pingSendFailures > 0
+        let mayHaveMissedEvents = notRespondingSent || pingTimeouts >= Self.rearmAfterTimeouts
+        firstPingDone = true
+        notRespondingSent = false
+        pingTimeouts = 0
+        pingSendFailures = 0
+        recoveryInterval = Self.initialRecoveryInterval
+        recoveryTask?.cancel()
+        recoveryTask = nil
+        if wasFailing {
+            await emitEvent(.phoneRespondingAgain)
         }
-        auth.network = await authData.authNetwork
-        auth.configVersion = GMConstants.makeConfigVersion()
-
-        var req = Authentication_RegisterRefreshRequest()
-        req.messageAuth = auth
-        req.currBrowserDevice = browser
-        req.unixTimestamp = timestamp
-        let refreshKey = await authData.refreshKey
-        req.signature = try refreshKey.signRefreshRequest(requestID: requestID, timestamp: timestamp)
-
-        var params = Authentication_RegisterRefreshRequest.Parameters()
-        params.emptyArr = Util_EmptyArr()
-
-        if let keys = await authData.pushKeys {
-            var more = Authentication_RegisterRefreshRequest.MoreParameters()
-            more.three = 3
-            var push = Authentication_RegisterRefreshRequest.PushRegistration()
-            push.type = "messages_web"
-            push.url = keys.url
-            push.p256Dh = keys.p256dh.base64URLEncodedStringNoPadding()
-            push.auth = keys.auth.base64URLEncodedStringNoPadding()
-            more.pushReg = push
-            params.moreParameters = more
-        }
-        req.parameters = params
-        req.messageType = 2
-
-        let resp = try await httpClient.post(
-            url: GMConstants.registerRefreshURL,
-            encoding: .pblite,
-            request: req,
-            response: Authentication_RegisterRefreshResponse.self
-        )
-
-        if resp.hasTokenData {
-            await authData.updateToken(token: resp.tokenData.tachyonAuthToken, ttl: resp.tokenData.ttl)
-            await emitEvent(.authTokenRefreshed)
+        if mayHaveMissedEvents {
+            requestMissedUpdates()
         }
     }
 
-    private static func isFatalListenError(_ error: Error) -> Bool {
-        if error is CancellationError { return true }
-        if case GMHTTPError.httpError(let statusCode, _) = error {
-            return statusCode == 401 || statusCode == 403
-        }
-        if case GMHTTPError.requestError(let statusCode, _, _) = error {
-            return statusCode == 401 || statusCode == 403
-        }
-        if error is URLError { return false }
-        return false
-    }
+    private func recoveryLoop(_ session: UInt64) async {
+        var didRearm = false
+        while isCurrent(session), pingTimeouts > 0 {
+            let interval = recoveryInterval
+            do {
+                try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            } catch { return }
+            guard isCurrent(session), pingTimeouts > 0 else { return }
 
-    private static func isTemporaryRefreshError(_ error: Error) -> Bool {
-        if let urlError = error as? URLError {
-            return urlError.code != .cancelled && urlError.code != .badURL
+            recoveryInterval = min(interval * 2, Self.maxRecoveryInterval)
+            if pingTimeouts >= Self.reconnectAfterTimeouts,
+               Date().timeIntervalSince(lastRecoveryReconnect) >= interval,
+               let reconnect = onRecoveryReconnect
+            {
+                Self.log.warning("Phone isn't answering pings; reconnecting")
+                lastRecoveryReconnect = Date()
+                // Reconnecting ends this session, and this task with it, so it runs separately.
+                Task { await reconnect() }
+                return
+            }
+            if pingTimeouts >= Self.rearmAfterTimeouts, !didRearm {
+                didRearm = true
+                try? await sessionHandler.requestUpdates(newSession: true)
+                guard isCurrent(session) else { return }
+            }
+            ping(session, timeout: Self.defaultPingTimeout)
         }
-        if case GMHTTPError.httpError(let statusCode, _) = error {
-            return statusCode == 408 || statusCode == 429 || statusCode >= 500
-        }
-        if case GMHTTPError.requestError(let statusCode, _, _) = error {
-            return statusCode == 408 || statusCode == 429 || statusCode >= 500
-        }
-        return false
     }
 
     // MARK: - Events

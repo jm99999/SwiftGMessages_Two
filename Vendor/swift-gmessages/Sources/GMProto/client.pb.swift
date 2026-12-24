@@ -30,6 +30,8 @@ public nonisolated enum Client_ConversationActionStatus: SwiftProtobuf.Enum, Swi
   case unknownActionStatus // = 0
   case delete // = 1
   case unblock // = 2
+  case muteConversation // = 5
+  case unmuteConversation // = 6
   case block // = 7
   case blockAndReport // = 8
   case UNRECOGNIZED(Int)
@@ -43,6 +45,8 @@ public nonisolated enum Client_ConversationActionStatus: SwiftProtobuf.Enum, Swi
     case 0: self = .unknownActionStatus
     case 1: self = .delete
     case 2: self = .unblock
+    case 5: self = .muteConversation
+    case 6: self = .unmuteConversation
     case 7: self = .block
     case 8: self = .blockAndReport
     default: self = .UNRECOGNIZED(rawValue)
@@ -54,6 +58,8 @@ public nonisolated enum Client_ConversationActionStatus: SwiftProtobuf.Enum, Swi
     case .unknownActionStatus: return 0
     case .delete: return 1
     case .unblock: return 2
+    case .muteConversation: return 5
+    case .unmuteConversation: return 6
     case .block: return 7
     case .blockAndReport: return 8
     case .UNRECOGNIZED(let i): return i
@@ -65,6 +71,8 @@ public nonisolated enum Client_ConversationActionStatus: SwiftProtobuf.Enum, Swi
     .unknownActionStatus,
     .delete,
     .unblock,
+    .muteConversation,
+    .unmuteConversation,
     .block,
     .blockAndReport,
   ]
@@ -542,6 +550,8 @@ public nonisolated struct Client_ListContactsRequest: Sendable {
   // `Message` and `Message+*Additions` files in the SwiftProtobuf library for
   // methods supported on all messages.
 
+  public var pageToken: String = String()
+
   /// = 1
   public var i1: Int32 = 0
 
@@ -574,6 +584,8 @@ public nonisolated struct Client_ListContactsResponse: Sendable {
   // methods supported on all messages.
 
   public var contacts: [Conversations_Contact] = []
+
+  public var nextPageToken: String = String()
 
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
@@ -1447,7 +1459,7 @@ public nonisolated struct Client_GetFullSizeImageResponse: Sendable {
 fileprivate nonisolated let _protobuf_package = "client"
 
 nonisolated extension Client_ConversationActionStatus: SwiftProtobuf._ProtoNameProviding {
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0UNKNOWN_ACTION_STATUS\0\u{1}DELETE\0\u{1}UNBLOCK\0\u{2}\u{5}BLOCK\0\u{1}BLOCK_AND_REPORT\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\0UNKNOWN_ACTION_STATUS\0\u{1}DELETE\0\u{1}UNBLOCK\0\u{2}\u{3}MUTE_CONVERSATION\0\u{1}UNMUTE_CONVERSATION\0\u{1}BLOCK\0\u{1}BLOCK_AND_REPORT\0")
 }
 
 nonisolated extension Client_ConversationMuteStatus: SwiftProtobuf._ProtoNameProviding {
@@ -2213,7 +2225,7 @@ nonisolated extension Client_ListMessagesResponse: SwiftProtobuf.Message, SwiftP
 
 nonisolated extension Client_ListContactsRequest: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListContactsRequest"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{5}i1\0\u{1}i2\0\u{1}i3\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{3}pageToken\0\u{2}\u{2}i1\0\u{1}i2\0\u{1}i3\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2221,6 +2233,7 @@ nonisolated extension Client_ListContactsRequest: SwiftProtobuf.Message, SwiftPr
       // allocates stack space for every case branch when no optimizations are
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
+      case 3: try { try decoder.decodeSingularStringField(value: &self.pageToken) }()
       case 5: try { try decoder.decodeSingularInt32Field(value: &self.i1) }()
       case 6: try { try decoder.decodeSingularInt32Field(value: &self.i2) }()
       case 7: try { try decoder.decodeSingularInt32Field(value: &self.i3) }()
@@ -2230,6 +2243,9 @@ nonisolated extension Client_ListContactsRequest: SwiftProtobuf.Message, SwiftPr
   }
 
   public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.pageToken.isEmpty {
+      try visitor.visitSingularStringField(value: self.pageToken, fieldNumber: 3)
+    }
     if self.i1 != 0 {
       try visitor.visitSingularInt32Field(value: self.i1, fieldNumber: 5)
     }
@@ -2243,6 +2259,7 @@ nonisolated extension Client_ListContactsRequest: SwiftProtobuf.Message, SwiftPr
   }
 
   public static func ==(lhs: Client_ListContactsRequest, rhs: Client_ListContactsRequest) -> Bool {
+    if lhs.pageToken != rhs.pageToken {return false}
     if lhs.i1 != rhs.i1 {return false}
     if lhs.i2 != rhs.i2 {return false}
     if lhs.i3 != rhs.i3 {return false}
@@ -2283,7 +2300,7 @@ nonisolated extension Client_ListTopContactsRequest: SwiftProtobuf.Message, Swif
 
 nonisolated extension Client_ListContactsResponse: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".ListContactsResponse"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{2}contacts\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{2}\u{2}contacts\0\u{1}nextPageToken\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -2292,6 +2309,7 @@ nonisolated extension Client_ListContactsResponse: SwiftProtobuf.Message, SwiftP
       // enabled. https://github.com/apple/swift-protobuf/issues/1034
       switch fieldNumber {
       case 2: try { try decoder.decodeRepeatedMessageField(value: &self.contacts) }()
+      case 3: try { try decoder.decodeSingularStringField(value: &self.nextPageToken) }()
       default: break
       }
     }
@@ -2301,11 +2319,15 @@ nonisolated extension Client_ListContactsResponse: SwiftProtobuf.Message, SwiftP
     if !self.contacts.isEmpty {
       try visitor.visitRepeatedMessageField(value: self.contacts, fieldNumber: 2)
     }
+    if !self.nextPageToken.isEmpty {
+      try visitor.visitSingularStringField(value: self.nextPageToken, fieldNumber: 3)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Client_ListContactsResponse, rhs: Client_ListContactsResponse) -> Bool {
     if lhs.contacts != rhs.contacts {return false}
+    if lhs.nextPageToken != rhs.nextPageToken {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

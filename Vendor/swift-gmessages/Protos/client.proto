@@ -112,6 +112,7 @@ message ListMessagesResponse {
 }
 
 message ListContactsRequest {
+    string pageToken = 3;
     int32 i1 = 5; // = 1
     int32 i2 = 6; // = 350
     int32 i3 = 7; // = 50
@@ -123,6 +124,7 @@ message ListTopContactsRequest {
 
 message ListContactsResponse {
     repeated conversations.Contact contacts = 2;
+    string nextPageToken = 3;
 }
 
 message ListTopContactsResponse {
@@ -204,6 +206,8 @@ enum ConversationActionStatus {
     UNKNOWN_ACTION_STATUS = 0;
     DELETE = 1;
     UNBLOCK = 2;
+    MUTE_CONVERSATION = 5;
+    UNMUTE_CONVERSATION = 6;
     BLOCK = 7;
     BLOCK_AND_REPORT = 8;
 }

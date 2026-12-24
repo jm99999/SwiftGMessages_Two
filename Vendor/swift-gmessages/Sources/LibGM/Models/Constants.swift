@@ -12,8 +12,8 @@ public struct GMClientConfiguration: Sendable, Equatable {
     public init(
         requestSoftTimeout: TimeInterval = 5,
         requestHardTimeout: TimeInterval = 60,
-        pingInterval: TimeInterval = 20 * 60,
-        pingAlertTimeoutCount: Int = 3,
+        pingInterval: TimeInterval = 60,
+        pingAlertTimeoutCount: Int = 4,
         stalledDataInterval: TimeInterval = 2 * 60 * 60 + 55 * 60
     ) {
         let normalizedSoftTimeout = max(0, requestSoftTimeout)

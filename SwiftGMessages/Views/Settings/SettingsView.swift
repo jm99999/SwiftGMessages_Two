@@ -2,6 +2,10 @@ import GMProto
 import SwiftUI
 import UserNotifications
 
+#if os(iOS)
+import UIKit
+#endif
+
 struct SettingsView: View {
     @EnvironmentObject private var model: GMAppModel
 
@@ -19,6 +23,9 @@ struct SettingsView: View {
     @AppStorage(GMPreferences.autoLoadLinkPreviews) private var autoLoadLinkPreviews: Bool = true
     @AppStorage(GMPreferences.debugServerEnabled) private var debugServerEnabled: Bool = false
 
+    @AppStorage(GMPreferences.backgroundRefreshEnabled) private var backgroundRefreshEnabled: Bool = true
+
+    @State private var isConfirmingLogout = false
     @State private var systemNotificationStatus: UNAuthorizationStatus = .notDetermined
 
     var body: some View {
@@ -49,7 +56,7 @@ struct SettingsView: View {
                 }
 
                 Button("Request Notification Permission") {
-                    Task { await ensureNotificationPermission(forcePrompt: true) }
+                    Task { await ensureNotificationPermission() }
                 }
                 .disabled(!notificationsEnabled)
             }
@@ -74,6 +81,16 @@ struct SettingsView: View {
                 }
             }
 
+            if !model.sims.isEmpty {
+                Section("Phone SIMs") {
+                    ForEach(model.sims) { sim in
+                        LabeledContent(sim.shortLabel) {
+                            Text([sim.carrierName, sim.phoneNumber].filter { !$0.isEmpty }.joined(separator: " · "))
+                        }
+                    }
+                }
+            }
+
             Section("Media") {
                 Toggle("Auto-load image previews", isOn: $autoLoadImagePreviews)
             }
@@ -84,67 +101,57 @@ struct SettingsView: View {
                     .disabled(!linkPreviewsEnabled)
             }
 
-            Section("Backend / Push & Sync") {
-                Toggle("Enable push registration", isOn: pushEnabledBinding)
+            #if os(iOS)
+            Section {
+                Toggle("Check for messages in the background", isOn: $backgroundRefreshEnabled)
+                    .onChange(of: backgroundRefreshEnabled) { _, _ in GMBackgroundRefresh.schedule() }
 
-                TextField("Push endpoint URL", text: pushEndpointBinding)
+                LabeledContent("iPad setting") { Text(backgroundRefreshStatusText) }
 
-                TextField("p256dh (base64 or base64url)", text: pushP256dhBinding, axis: .vertical)
-                    .lineLimit(1...3)
-                    .font(.system(.caption, design: .monospaced))
+                Button("Check Now") {
+                    Task { await model.runBackgroundSyncNow() }
+                }
+                .disabled(model.isBackgroundSyncRunning)
 
-                TextField("auth (base64 or base64url)", text: pushAuthBinding, axis: .vertical)
-                    .lineLimit(1...2)
-                    .font(.system(.caption, design: .monospaced))
+                if model.backgroundSyncHistory.isEmpty {
+                    Text("iOS hasn't run a check yet.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    DisclosureGroup("Recent checks") {
+                        ForEach(model.backgroundSyncHistory) { record in
+                            LabeledContent(record.startedAt.formatted(date: .abbreviated, time: .shortened)) {
+                                Text(backgroundSyncResultText(record))
+                            }
+                        }
+                    }
+                }
+            } header: {
+                Text("Background Refresh")
+            } footer: {
+                Text("iOS decides when these checks happen, usually from every 15 minutes to every few hours. They stop if you swipe the app away in the app switcher, until you open it again.")
+            }
+            #endif
 
-                Toggle("Enable scheduled background sync", isOn: backgroundSyncEnabledBinding)
+            Section("Web Push (Advanced)") {
+                DisclosureGroup("Forward to your own push server") {
+                    Toggle("Enable push registration", isOn: pushBinding(\.enabled))
 
-                Stepper(
-                    "Background sync interval: \(model.pushConfiguration.backgroundSyncIntervalMinutes) minutes",
-                    value: backgroundSyncIntervalBinding,
-                    in: GMPushConfiguration.minBackgroundSyncIntervalMinutes...GMPushConfiguration.maxBackgroundSyncIntervalMinutes
-                )
-                .disabled(!model.pushConfiguration.backgroundSyncEnabled)
+                    TextField("Push endpoint URL", text: pushBinding(\.endpointURL))
 
-                HStack(spacing: 10) {
+                    TextField("p256dh (base64 or base64url)", text: pushBinding(\.p256dh), axis: .vertical)
+                        .lineLimit(1...3)
+                        .font(.system(.caption, design: .monospaced))
+
+                    TextField("auth (base64 or base64url)", text: pushBinding(\.auth), axis: .vertical)
+                        .lineLimit(1...2)
+                        .font(.system(.caption, design: .monospaced))
+
                     Button("Register Push Now") {
                         Task { await model.registerPushNow() }
                     }
 
-                    Button("Run Background Sync") {
-                        Task { await model.runBackgroundSyncNow() }
-                    }
-                }
-
-                LabeledContent("Registration status") {
-                    Text(model.pushRegistrationStatusText.isEmpty ? "Not registered yet" : model.pushRegistrationStatusText)
-                        .foregroundStyle(.secondary)
-                }
-
-                LabeledContent("Last registration") {
-                    if let d = model.pushConfiguration.lastRegisteredAt {
-                        Text(d.formatted(date: .numeric, time: .shortened))
-                    } else {
-                        Text("Never")
-                    }
-                }
-
-                LabeledContent("Background sync status") {
-                    let base = model.backgroundSyncStatusText.isEmpty ? "No background sync yet" : model.backgroundSyncStatusText
-                    if model.isBackgroundSyncRunning {
-                        Text("Running... \(base)")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Text(base)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                LabeledContent("Last background sync") {
-                    if let d = model.backgroundSyncLastRunAt {
-                        Text(d.formatted(date: .numeric, time: .shortened))
-                    } else {
-                        Text("Never")
+                    LabeledContent("Status") {
+                        Text(model.pushRegistrationStatusText.isEmpty ? "Not registered" : model.pushRegistrationStatusText)
                     }
                 }
             }
@@ -182,9 +189,20 @@ struct SettingsView: View {
 
             Section("Account") {
                 Button(role: .destructive) {
-                    Task { await model.logout() }
+                    isConfirmingLogout = true
                 } label: {
                     Label("Logout and unpair this device", systemImage: "rectangle.portrait.and.arrow.right")
+                }
+                .confirmationDialog(
+                    "Log out and unpair?",
+                    isPresented: $isConfirmingLogout,
+                    titleVisibility: .visible
+                ) {
+                    Button("Log Out", role: .destructive) {
+                        Task { await model.logout() }
+                    }
+                } message: {
+                    Text("This removes your messages from this device. You'll have to pair with your phone again to use the app.")
                 }
             }
         }
@@ -198,12 +216,8 @@ struct SettingsView: View {
         }
     }
 
-    private func ensureNotificationPermission(forcePrompt: Bool = false) async {
-        if forcePrompt {
-            _ = await GMNotifications.requestAuthorizationIfNeeded()
-        } else {
-            _ = await GMNotifications.requestAuthorizationIfNeeded()
-        }
+    private func ensureNotificationPermission() async {
+        await GMNotifications.requestAuthorizationIfNeeded()
         systemNotificationStatus = await GMNotifications.authorizationStatus()
 
         // If the user turned the toggle on but the system permission is denied, turn it back off.
@@ -223,59 +237,32 @@ struct SettingsView: View {
         }
     }
 
-    private var pushEnabledBinding: Binding<Bool> {
+    private func pushBinding<Value>(_ keyPath: WritableKeyPath<GMPushConfiguration, Value>) -> Binding<Value> {
         Binding(
-            get: { model.pushConfiguration.enabled },
-            set: { value in
-                model.updatePushConfiguration { $0.enabled = value }
-            }
+            get: { model.pushConfiguration[keyPath: keyPath] },
+            set: { value in model.updatePushConfiguration { $0[keyPath: keyPath] = value } }
         )
     }
 
-    private var pushEndpointBinding: Binding<String> {
-        Binding(
-            get: { model.pushConfiguration.endpointURL },
-            set: { value in
-                model.updatePushConfiguration { $0.endpointURL = value }
-            }
-        )
+    #if os(iOS)
+    private var backgroundRefreshStatusText: String {
+        switch UIApplication.shared.backgroundRefreshStatus {
+        case .available: "Allowed"
+        case .denied: "Off in iPad Settings"
+        case .restricted: "Not allowed on this iPad"
+        @unknown default: "Unknown"
+        }
     }
 
-    private var pushP256dhBinding: Binding<String> {
-        Binding(
-            get: { model.pushConfiguration.p256dh },
-            set: { value in
-                model.updatePushConfiguration { $0.p256dh = value }
-            }
-        )
+    private func backgroundSyncResultText(_ record: GMBackgroundSyncRecord) -> String {
+        if let problem = record.problem { return problem }
+        switch record.notificationCount {
+        case 0: return "Nothing new"
+        case 1: return "1 notification"
+        default: return "\(record.notificationCount) notifications"
+        }
     }
-
-    private var pushAuthBinding: Binding<String> {
-        Binding(
-            get: { model.pushConfiguration.auth },
-            set: { value in
-                model.updatePushConfiguration { $0.auth = value }
-            }
-        )
-    }
-
-    private var backgroundSyncEnabledBinding: Binding<Bool> {
-        Binding(
-            get: { model.pushConfiguration.backgroundSyncEnabled },
-            set: { value in
-                model.updatePushConfiguration { $0.backgroundSyncEnabled = value }
-            }
-        )
-    }
-
-    private var backgroundSyncIntervalBinding: Binding<Int> {
-        Binding(
-            get: { model.pushConfiguration.backgroundSyncIntervalMinutes },
-            set: { value in
-                model.updatePushConfiguration { $0.backgroundSyncIntervalMinutes = value }
-            }
-        )
-    }
+    #endif
 }
 
 #Preview("Settings", traits: .fixedLayout(width: 720, height: 760)) {

@@ -7,7 +7,8 @@ Public API from `LibGM`.
 ```swift
 enum GMClientError: Error {
     case notLoggedIn
-    case backgroundPollingExitedUncleanly
+    case loginRejected
+    case pairingRejected
 }
 ```
 

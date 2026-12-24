@@ -15,6 +15,9 @@ actor GMCacheStore {
     private let conversationsFileURL: URL
     private let contactsFileURL: URL
     private let topContactsFileURL: URL
+    private let phoneSettingsFileURL: URL
+    private let draftsFileURL: URL
+    private let mediaLimitBytes: Int
 
     private var memoryConversations: [Conversations_Conversation]?
     private var memoryMessages: [String: Client_ListMessagesResponse] = [:]
@@ -24,14 +27,17 @@ actor GMCacheStore {
     private var pendingMessageWrites: [String: Task<Void, Never>] = [:]
     private var pendingConversationsWrite: Task<Void, Never>?
 
-    init(rootURL: URL) {
+    init(rootURL: URL, mediaLimitBytes: Int = 500_000_000) {
         self.rootURL = rootURL
+        self.mediaLimitBytes = mediaLimitBytes
         self.messagesDirURL = rootURL.appendingPathComponent("messages", isDirectory: true)
         self.mediaDirURL = rootURL.appendingPathComponent("media", isDirectory: true)
         self.linksDirURL = rootURL.appendingPathComponent("links", isDirectory: true)
         self.conversationsFileURL = rootURL.appendingPathComponent("conversations.pb")
         self.contactsFileURL = rootURL.appendingPathComponent("contacts.pb")
         self.topContactsFileURL = rootURL.appendingPathComponent("top_contacts.pb")
+        self.phoneSettingsFileURL = rootURL.appendingPathComponent("phone_settings.pb")
+        self.draftsFileURL = rootURL.appendingPathComponent("drafts.json")
     }
 
     // MARK: - Conversations
@@ -54,6 +60,40 @@ actor GMCacheStore {
             return nil
         }
     }
+
+    /// The phone sends its settings a few seconds after connecting; the saved copy means the SIM
+    /// names are there from launch.
+    func loadPhoneSettings() -> Settings_Settings? {
+        guard let data = try? Data(contentsOf: phoneSettingsFileURL) else { return nil }
+        return try? Settings_Settings(serializedBytes: data)
+    }
+
+    func savePhoneSettings(_ settings: Settings_Settings) {
+        do {
+            try ensureDirectories()
+            try settings.serializedData().write(to: phoneSettingsFileURL, options: .atomic)
+        } catch {
+            // Best-effort cache.
+        }
+    }
+
+    // MARK: - Drafts
+
+    func loadDrafts() -> [String: String] {
+        guard let data = try? Data(contentsOf: draftsFileURL) else { return [:] }
+        return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+    }
+
+    func saveDrafts(_ drafts: [String: String]) {
+        do {
+            try ensureDirectories()
+            try JSONEncoder().encode(drafts).write(to: draftsFileURL, options: .atomic)
+        } catch {
+            // Best-effort cache.
+        }
+    }
+
+    // MARK: - Contacts
 
     func loadContacts() -> (contacts: [Conversations_Contact], top: [Conversations_Contact])? {
         guard let data = try? Data(contentsOf: contactsFileURL),
@@ -86,11 +126,14 @@ actor GMCacheStore {
         pendingConversationsWrite = Task { [weak self] in
             // Debounce slightly to avoid thrashing when the UI triggers multiple refreshes.
             try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
             await self?.flushConversationsToDisk()
         }
     }
 
     private func flushConversationsToDisk() {
+        pendingConversationsWrite?.cancel()
+        pendingConversationsWrite = nil
         guard let conversations = memoryConversations else { return }
         do {
             try ensureDirectories()
@@ -146,12 +189,15 @@ actor GMCacheStore {
         scheduleMessageFlush(conversationID: conversationID)
     }
 
-    func saveMessagesResponse(
+    /// Changes a conversation's cached messages. Does nothing for a conversation that isn't cached,
+    /// because a thread made of a few loose messages would look like the whole conversation.
+    func updateMessagesIfCached(
         conversationID: String,
-        response: Client_ListMessagesResponse
+        _ change: @Sendable (inout [Conversations_Message], inout Client_Cursor?) -> Void
     ) {
-        memoryMessages[conversationID] = response
-        scheduleMessageFlush(conversationID: conversationID)
+        guard var (messages, cursor) = loadMessages(conversationID: conversationID) else { return }
+        change(&messages, &cursor)
+        saveMessages(conversationID: conversationID, messages: messages, cursor: cursor)
     }
 
     /// Update an existing cached conversation with an incoming message.
@@ -187,11 +233,13 @@ actor GMCacheStore {
         pendingMessageWrites[conversationID] = Task { [weak self] in
             // Debounce writes (incoming messages can arrive in bursts).
             try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled else { return }
             await self?.flushMessagesToDisk(conversationID: conversationID)
         }
     }
 
     private func flushMessagesToDisk(conversationID: String) {
+        pendingMessageWrites.removeValue(forKey: conversationID)?.cancel()
         guard let resp = memoryMessages[conversationID] else { return }
         do {
             try ensureDirectories()
@@ -243,9 +291,31 @@ actor GMCacheStore {
             let url = mediaDirURL.appendingPathComponent(fileName)
             try data.write(to: url, options: .atomic)
             memoryMediaURLs[mediaID] = url
+            trimMedia(keeping: url)
             return url
         } catch {
             return nil
+        }
+    }
+
+    /// Deletes the oldest downloads once they take up too much space. They can be downloaded again.
+    private func trimMedia(keeping newest: URL) {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .contentModificationDateKey]
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: mediaDirURL, includingPropertiesForKeys: Array(keys)
+        ) else { return }
+        var files = urls.compactMap { url -> (url: URL, size: Int, date: Date)? in
+            guard let values = try? url.resourceValues(forKeys: keys) else { return nil }
+            return (url, values.fileSize ?? 0, values.contentModificationDate ?? .distantPast)
+        }
+        var total = files.reduce(0) { $0 + $1.size }
+        guard total > mediaLimitBytes else { return }
+        files.sort { $0.date < $1.date }
+        // Go well under the limit so this doesn't run again for every download.
+        for file in files where total > mediaLimitBytes * 3 / 4 {
+            guard file.url.lastPathComponent != newest.lastPathComponent else { continue }
+            try? FileManager.default.removeItem(at: file.url)
+            total -= file.size
         }
     }
 
@@ -276,6 +346,14 @@ actor GMCacheStore {
 
     // MARK: - Maintenance
 
+    /// Writes everything that is still waiting to be written. Call before the app can be suspended.
+    func flushAll() {
+        if pendingConversationsWrite != nil { flushConversationsToDisk() }
+        for conversationID in Array(pendingMessageWrites.keys) {
+            flushMessagesToDisk(conversationID: conversationID)
+        }
+    }
+
     func clearAll() {
         pendingConversationsWrite?.cancel()
         pendingConversationsWrite = nil
@@ -305,7 +383,14 @@ actor GMCacheStore {
     }
 
     private func ensureDirectories() throws {
-        try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+        if !FileManager.default.fileExists(atPath: rootURL.path) {
+            try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
+            // Everything here can be fetched from the phone again, so keep it out of device backups.
+            var url = rootURL
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            try? url.setResourceValues(values)
+        }
         try FileManager.default.createDirectory(at: messagesDirURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: mediaDirURL, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: linksDirURL, withIntermediateDirectories: true)

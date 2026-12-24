@@ -13,6 +13,8 @@ public actor MediaHandler {
     /// Auth data for authenticated requests
     private let authData: AuthData
 
+    private let tokenRefresher: TokenRefresher?
+
     /// HTTP session for media requests
     private var session: URLSession
 
@@ -22,7 +24,14 @@ public actor MediaHandler {
     /// Create a new media handler
     public init(authData: AuthData, proxyURL: URL? = nil) {
         self.authData = authData
+        self.tokenRefresher = nil
         self.session = Self.makeSession(proxyURL: proxyURL)
+    }
+
+    init(authData: AuthData, tokenRefresher: TokenRefresher) {
+        self.authData = authData
+        self.tokenRefresher = tokenRefresher
+        self.session = Self.makeSession(proxyURL: nil)
     }
 
     public func setProxy(_ proxyURL: URL?) {
@@ -34,6 +43,9 @@ public actor MediaHandler {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 120
         config.timeoutIntervalForResource = 300
+        config.httpCookieStorage = nil
+        config.httpShouldSetCookies = false
+        config.urlCache = nil
         if let proxyURL {
             let host = proxyURL.host ?? ""
             let port = proxyURL.port ?? 8080
@@ -99,6 +111,7 @@ public actor MediaHandler {
         encryptedData: Data,
         mimeType: String
     ) async throws -> StartUploadResponse {
+        try await tokenRefresher?.ensureFresh()
         // Build upload request payload
         var request = Client_StartMediaUploadRequest()
         request.attachmentType = 1
@@ -243,6 +256,7 @@ public actor MediaHandler {
         }
 
         Self.log.info("Download start mediaID=\(String(mediaID.suffix(6)), privacy: .public) keyLen=\(keyToUse.count, privacy: .public)")
+        try await tokenRefresher?.ensureFresh()
         // Build download request
         var request = Client_DownloadAttachmentRequest()
 
@@ -487,29 +501,49 @@ public enum MediaTypes {
 
     /// MIME type to format mapping
     public static let mimeToFormat: [String: MediaType] = [
-        // Images
         "image/jpeg": MediaType(fileExtension: "jpeg", format: .imageJpeg),
         "image/jpg": MediaType(fileExtension: "jpg", format: .imageJpg),
         "image/png": MediaType(fileExtension: "png", format: .imagePng),
         "image/gif": MediaType(fileExtension: "gif", format: .imageGif),
+        "image/wbmp": MediaType(fileExtension: "wbmp", format: .imageWbmp),
         "image/bmp": MediaType(fileExtension: "bmp", format: .imageXMsBmp),
-
-        // Videos
+        "image/x-ms-bmp": MediaType(fileExtension: "bmp", format: .imageXMsBmp),
         "video/mp4": MediaType(fileExtension: "mp4", format: .videoMp4),
+        "video/3gpp2": MediaType(fileExtension: "3gpp2", format: .video3G2),
         "video/3gpp": MediaType(fileExtension: "3gpp", format: .video3Gpp),
         "video/webm": MediaType(fileExtension: "webm", format: .videoWebm),
-
-        // Audio
+        "video/x-matroska": MediaType(fileExtension: "mkv", format: .videoMkv),
         "audio/aac": MediaType(fileExtension: "aac", format: .audioAac),
         "audio/amr": MediaType(fileExtension: "amr", format: .audioAmr),
         "audio/mp3": MediaType(fileExtension: "mp3", format: .audioMp3),
         "audio/mpeg": MediaType(fileExtension: "mpeg", format: .audioMpeg),
+        "audio/mpg": MediaType(fileExtension: "mpg", format: .audioMpg),
+        "audio/mp4": MediaType(fileExtension: "mp4", format: .audioMp4),
+        "audio/mp4-latm": MediaType(fileExtension: "latm", format: .audioMp4Latm),
+        "audio/3gpp": MediaType(fileExtension: "3gpp", format: .audio3Gpp),
         "audio/ogg": MediaType(fileExtension: "ogg", format: .audioOgg),
-
-        // Documents
+        "text/vcard": MediaType(fileExtension: "vcf", format: .textVcard),
         "application/pdf": MediaType(fileExtension: "pdf", format: .appPdf),
         "text/plain": MediaType(fileExtension: "txt", format: .appTxt),
-        "text/vcard": MediaType(fileExtension: "vcf", format: .textVcard),
+        "text/html": MediaType(fileExtension: "html", format: .appHtml),
+        "application/msword": MediaType(fileExtension: "doc", format: .appDoc),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": MediaType(fileExtension: "docx", format: .appDocx),
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": MediaType(fileExtension: "pptx", format: .appPptx),
+        "application/vnd.ms-powerpoint": MediaType(fileExtension: "ppt", format: .appPpt),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": MediaType(fileExtension: "xlsx", format: .appXlsx),
+        "application/vnd.ms-excel": MediaType(fileExtension: "xls", format: .appXls),
+        "application/vnd.android.package-archive": MediaType(fileExtension: "apk", format: .appApk),
+        "application/zip": MediaType(fileExtension: "zip", format: .appZip),
+        "application/java-archive": MediaType(fileExtension: "jar", format: .appJar),
+        "text/x-calendar": MediaType(fileExtension: "vcs", format: .calTextVcalendar),
+        "text/calendar": MediaType(fileExtension: "ics", format: .calTextCalendar),
+
+        // Not in the reference table, but what Apple devices produce.
+        "audio/x-m4a": MediaType(fileExtension: "m4a", format: .audioMp4),
+        "audio/m4a": MediaType(fileExtension: "m4a", format: .audioMp4),
+        "text/x-vcard": MediaType(fileExtension: "vcf", format: .textVcard),
+        "video/quicktime": MediaType(fileExtension: "mov", format: .videoUnspecified),
+        "image/heic": MediaType(fileExtension: "heic", format: .imageUnspecified),
     ]
 
     /// Get format for MIME type
@@ -527,6 +561,8 @@ public enum MediaTypes {
             return .videoUnspecified
         case "audio":
             return .audioUnspecified
+        case "text":
+            return .appTxt
         default:
             return .appUnspecified
         }
@@ -534,11 +570,12 @@ public enum MediaTypes {
 
     /// Get file extension for format
     public static func extensionFor(format: Conversations_MediaFormats) -> String {
-        for (_, mediaType) in mimeToFormat {
-            if mediaType.format == format {
-                return mediaType.fileExtension
-            }
+        switch format {
+        case .unspecifiedType, .imageUnspecified, .videoUnspecified, .audioUnspecified, .appUnspecified:
+            return "bin"
+        default:
+            // Sorted, so formats with more than one MIME type always give the same answer.
+            return mimeToFormat.values.filter { $0.format == format }.map(\.fileExtension).min() ?? "bin"
         }
-        return "bin"
     }
 }

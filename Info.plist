@@ -10,6 +10,7 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.swiftgmessages.refresh</string>
+		<string>com.swiftgmessages.sync</string>
 	</array>
 </dict>
 </plist>

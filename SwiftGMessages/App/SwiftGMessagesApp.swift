@@ -8,6 +8,10 @@
 import SwiftUI
 import UserNotifications
 
+#if os(macOS)
+import AppKit
+#endif
+
 @main
 struct SwiftGMessagesApp: App {
     @StateObject private var model: GMAppModel
@@ -16,6 +20,7 @@ struct SwiftGMessagesApp: App {
     init() {
         let model = GMAppModel()
         _model = StateObject(wrappedValue: model)
+        GMNotificationDelegate.shared.onOpenConversation = { model.openConversationFromNotification($0) }
         UNUserNotificationCenter.current().delegate = GMNotificationDelegate.shared
         #if os(iOS)
         GMBackgroundRefresh.register(model: model)
@@ -26,15 +31,24 @@ struct SwiftGMessagesApp: App {
         WindowGroup {
             ContentView()
                 .environmentObject(model)
+                #if os(iOS)
+                // Becoming active also starts the model. It isn't started when the view appears,
+                // because iOS can create the view while the app is in the background.
+                .onChange(of: scenePhase, initial: true) { _, newPhase in
+                    Task { await model.handleScenePhaseChange(newPhase) }
+                    if newPhase == .background { GMBackgroundRefresh.schedule() }
+                }
+                #else
                 .task {
                     await model.start()
                 }
-                .onChange(of: scenePhase) { _, newPhase in
-                    Task { await model.handleScenePhaseChange(newPhase) }
-                    #if os(iOS)
-                    if newPhase == .background { GMBackgroundRefresh.schedule() }
-                    #endif
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    Task { await model.handleScenePhaseChange(.active) }
                 }
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.willResignActiveNotification)) { _ in
+                    Task { await model.handleScenePhaseChange(.inactive) }
+                }
+                #endif
                 #if os(macOS)
                 .frame(minWidth: 980, minHeight: 640)
                 #endif

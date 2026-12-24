@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-enum GMLogCategory: String {
+nonisolated enum GMLogCategory: String {
     case app
     case events
     case cache
@@ -10,7 +10,7 @@ enum GMLogCategory: String {
     case network
 }
 
-enum GMLog {
+nonisolated enum GMLog {
     private static let subsystem = Bundle.main.bundleIdentifier ?? "SwiftGMessages"
 
     private static func logger(_ category: GMLogCategory) -> Logger {
@@ -26,8 +26,9 @@ enum GMLog {
     // MARK: - In-memory ring buffer (for the opt-in debug log server)
 
     private static let bufferLock = NSLock()
-    private static var buffer: [(seq: UInt64, line: String)] = []
-    private static var nextSeq: UInt64 = 1
+    // Both are only used with the lock held.
+    private nonisolated(unsafe) static var buffer: [(seq: UInt64, line: String)] = []
+    private nonisolated(unsafe) static var nextSeq: UInt64 = 1
     private static let bufferCapacity = 3000
 
     private static func record(_ level: String, _ category: GMLogCategory, _ message: String) {

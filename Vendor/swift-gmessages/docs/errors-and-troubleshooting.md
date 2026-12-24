@@ -4,7 +4,8 @@
 
 - `GMClientError`
   - `notLoggedIn`
-  - `backgroundPollingExitedUncleanly`
+  - `loginRejected`
+  - `pairingRejected`
 - `PairingError`
 - `GMHTTPError`
 - `MediaError`
@@ -37,14 +38,21 @@ Fix:
 - keep reconnect/backoff logic
 - verify proxy config and connectivity
 
-## `backgroundPollingExitedUncleanly`
+## `loginRejected`
 
 Cause:
-- background poll opened but no data payload arrived in expected window
+- Google refused the saved login, and also a token that was refreshed just before
 
 Fix:
-- retry once with jitter
-- escalate to foreground `connect` for deeper diagnostics
+- pair again; a single 401 or 403 is retried by the library and isn't reported as this
+
+## `pairingRejected`
+
+Cause:
+- the phone's data can't be read with the saved keys, or the phone keeps refusing requests
+
+Fix:
+- remove the device on the phone, and pair again
 
 ## Diagnostics Checklist
 

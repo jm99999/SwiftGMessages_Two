@@ -3,6 +3,8 @@ import SwiftUI
 
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 struct MessagesRootView: View {
@@ -47,7 +49,7 @@ struct MessagesRootView: View {
                 List(selection: Binding(get: {
                     model.selectedConversationID
                 }, set: { newValue in
-                    Task { await model.selectConversation(newValue) }
+                    model.openConversation(newValue)
                 })) {
                     ForEach(filteredConversations, id: \.conversationID) { conv in
                         ConversationRow(conversation: conv)
@@ -59,7 +61,9 @@ struct MessagesRootView: View {
                 #else
                 .listStyle(.plain)
                 .overlay {
-                    if filteredConversations.isEmpty {
+                    if model.conversations.isEmpty, model.isLoadingConversations || !isConnected {
+                        ProgressView("Loading conversations...")
+                    } else if filteredConversations.isEmpty {
                         ContentUnavailableView {
                             Label(emptyTitle, systemImage: "message")
                         } description: {
@@ -70,6 +74,16 @@ struct MessagesRootView: View {
                 #endif
                 .refreshable {
                     await model.refreshConversations()
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !isConnected, !model.connectionStatusText.isEmpty {
+                    Label(model.connectionStatusText, systemImage: "antenna.radiowaves.left.and.right.slash")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity)
+                        .background(.bar)
                 }
             }
             .navigationTitle(navigationTitle)
@@ -113,6 +127,7 @@ struct MessagesRootView: View {
                         Image(systemName: "square.and.pencil")
                             .accessibilityLabel("New Message")
                     }
+                    .keyboardShortcut("n")
                 }
                 #else
                 ToolbarItem(placement: .primaryAction) {
@@ -147,6 +162,8 @@ struct MessagesRootView: View {
         }
         #endif
     }
+
+    private var isConnected: Bool { model.connectionStatusText == GMAppModel.connectedText }
 
     private var navigationTitle: String {
         model.conversationFolder == .inbox ? "Messages" : model.conversationFolder.title
@@ -212,6 +229,8 @@ private struct ConversationRow: View {
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(conversation.unread ? "Unread" : "")
         .contextMenu {
             Button("Copy Conversation ID") {
                 copyToClipboard(conversation.conversationID)
@@ -272,6 +291,8 @@ private struct ConversationRow: View {
         #if os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
+        #else
+        UIPasteboard.general.string = s
         #endif
     }
 }

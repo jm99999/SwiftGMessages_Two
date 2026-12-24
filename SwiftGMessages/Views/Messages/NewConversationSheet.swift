@@ -24,6 +24,10 @@ struct NewConversationSheet: View {
 
     @State private var phoneNumber: String = ""
     @State private var initialMessage: String = ""
+    /// Empty means the phone picks the SIM.
+    @State private var simID: String = ""
+    @State private var isCreating = false
+    @State private var errorText: String?
 
     private var contactSuggestions: [ContactSuggestion] {
         let query = phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,7 +45,7 @@ struct NewConversationSheet: View {
     }
 
     private var canSend: Bool {
-        !phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
+        !isCreating && !phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
         !initialMessage.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
@@ -79,6 +83,21 @@ struct NewConversationSheet: View {
 
                 Divider()
                     .padding(.leading, 16)
+
+                errorLabel
+                    .padding(.horizontal, 16)
+
+                if model.sims.count > 1 {
+                    HStack {
+                        simPicker
+                        Spacer()
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
+
+                    Divider()
+                        .padding(.leading, 16)
+                }
 
                 if contactSuggestions.isEmpty {
                     if phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -136,19 +155,6 @@ struct NewConversationSheet: View {
 
     private var iOSComposer: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            Button {
-                // Attachment support is intentionally reserved for the conversation screen.
-            } label: {
-                Image(systemName: "plus")
-                    .font(.body.weight(.semibold))
-                    .frame(width: 34, height: 34)
-                    .background(.quaternary, in: Circle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
-            .accessibilityLabel("Add attachment")
-            .disabled(true)
-
             HStack(alignment: .bottom, spacing: 6) {
                 TextField("Message", text: $initialMessage, axis: .vertical)
                     .textFieldStyle(.plain)
@@ -167,6 +173,7 @@ struct NewConversationSheet: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(!canSend)
+                .keyboardShortcut(.return, modifiers: .command)
                 .accessibilityLabel("Send message")
                 .padding(.trailing, 3)
                 .padding(.bottom, 3)
@@ -202,7 +209,7 @@ struct NewConversationSheet: View {
                     createConversation()
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(isCreating || phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .frame(width: 88, alignment: .trailing)
             }
             .padding(.horizontal, 20)
@@ -231,9 +238,15 @@ struct NewConversationSheet: View {
                                 .strokeBorder(.secondary.opacity(0.18))
                         }
 
+                        errorLabel
+
                         Text("Enter a 10-digit US number, a +E.164 number, or choose a synced contact.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                    }
+
+                    if model.sims.count > 1 {
+                        simPicker
                     }
 
                     if !contactSuggestions.isEmpty {
@@ -309,20 +322,50 @@ struct NewConversationSheet: View {
     }
     #endif
 
+    @ViewBuilder
+    private var errorLabel: some View {
+        if let errorText {
+            Label(errorText, systemImage: "exclamationmark.circle.fill")
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .padding(.vertical, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var simPicker: some View {
+        Picker("From:", selection: $simID) {
+            Text("Phone's choice of SIM").tag("")
+            ForEach(model.sims) { sim in
+                Text(sim.label).tag(sim.id)
+            }
+        }
+        #if os(iOS)
+        .pickerStyle(.menu)
+        #endif
+    }
+
     private func sendConversation() {
         guard canSend else { return }
         createConversation()
     }
 
     private func createConversation() {
-        let number = phoneNumber
-        let message = initialMessage
-        isPresented = false
+        isCreating = true
+        errorText = nil
         Task {
-            await model.createConversation(
-                phoneNumberRaw: number,
-                initialMessage: message
-            )
+            defer { isCreating = false }
+            do {
+                try await model.createConversation(
+                    phoneNumberRaw: phoneNumber,
+                    initialMessage: initialMessage,
+                    simID: simID.isEmpty ? nil : simID
+                )
+                isPresented = false
+            } catch {
+                // Keep the sheet open, so nothing that was typed is lost.
+                errorText = error.localizedDescription
+            }
         }
     }
 

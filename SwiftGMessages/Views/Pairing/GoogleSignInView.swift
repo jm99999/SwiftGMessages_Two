@@ -211,6 +211,13 @@ private struct GoogleSignInWebView {
             ))
         }
 
+        /// The sheet was closed. Pairing must not start after that.
+        func tearDown() {
+            phase = .done
+            watchdog?.cancel()
+            webView?.stopLoading()
+        }
+
         private func report(_ error: Error, in webView: WKWebView) {
             let nsError = error as NSError
             let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
@@ -269,10 +276,12 @@ private struct GoogleSignInWebView {
 extension GoogleSignInWebView: NSViewRepresentable {
     func makeNSView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
     func updateNSView(_ nsView: WKWebView, context: Context) {}
+    static func dismantleNSView(_ nsView: WKWebView, coordinator: Coordinator) { coordinator.tearDown() }
 }
 #else
 extension GoogleSignInWebView: UIViewRepresentable {
     func makeUIView(context: Context) -> WKWebView { makeWebView(coordinator: context.coordinator) }
     func updateUIView(_ uiView: WKWebView, context: Context) {}
+    static func dismantleUIView(_ uiView: WKWebView, coordinator: Coordinator) { coordinator.tearDown() }
 }
 #endif

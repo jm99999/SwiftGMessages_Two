@@ -16,16 +16,16 @@ A native macOS and iOS client for Google Messages. Pair your Android phone and a
 - **Real-Time Sync** - Conversations and messages stay up to date via live event stream
 - **Send & Receive** - Text messages, media attachments, and voice recordings
 - **Reactions & Read Receipts** - React to messages, see typing indicators and read status
-- **Push Notifications** - Configurable push notification support with custom backend endpoint
-- **Background App Refresh** - iOS `BGAppRefreshTask` opportunistically fetches new messages and posts local notifications while suspended (throttled by iOS; not real-time)
-- **Conversation Management** - Search, archive, mute, and organize conversations
+- **Dual SIM** - Choose which of the phone's SIMs a conversation uses
+- **Notifications** - While the app is running, new messages in other conversations can notify. In the background, iOS wakes the app now and then to check (see below)
+- **Conversation Management** - Search and archive conversations; start new ones from the phone's contacts
 - **Link Previews** - Automatic link metadata fetching and display
 - **Multi-Platform** - Runs natively on macOS, iOS, and visionOS
 
 ## Requirements
 
 - macOS 26.1+ / iOS 26.1+ / visionOS 26.1+
-- Xcode 16+
+- Xcode 26.1+
 - An Android phone with Google Messages installed
 
 ## Getting Started
@@ -69,19 +69,36 @@ The Google Messages protocol client lives in `Vendor/swift-gmessages/` (a vendor
 [swift-gmessages](https://github.com/mweinbach/swift-gmessages); see `Vendor/README.md` for the
 local changes, several ported from [mautrix-gmessages](https://github.com/mautrix/gmessages)).
 
+### Notifications and background refresh
+
+This app has no push server, so there are no instant alerts while it's in the background:
+
+- For about 25 seconds after you leave the app it stays connected, and new messages still notify.
+- After that, iOS wakes it for short checks (`BGAppRefreshTask` and `BGProcessingTask`). iOS decides
+  when, usually from every 15 minutes to every few hours. Settings shows the recent checks.
+- Closing the app from the app switcher stops the checks until it's opened again.
+
+Settings > Web Push can register your own Web Push endpoint with Google. That is for forwarding to a
+server you run; the app itself can't receive those pushes.
+
+### Good to know
+
+This is an unofficial client. It uses the protocol of Google Messages for web, and presents itself to
+Google as Chrome on Android. Google doesn't support that and could block it or restrict an account.
+
 ## Architecture
 
 The app follows an **MVVM pattern with actor-based concurrency**:
 
 ```
 App/                 Entry point, scene setup
-Models/              App state (GMAppModel), preferences, push config
-Services/            Event stream handler, disk/memory cache, notifications
+Models/              App state (GMAppModel and its extensions), client protocol, preferences
+Services/            Event stream, disk/memory cache, notifications, background refresh
 Utilities/           Logging, date parsing, styling
 Views/
   Messages/          Conversation list, message thread, composer
-  Pairing/           QR code pairing flow
-  Settings/          Notification, sync, and account settings
+  Pairing/           Google account and QR code pairing
+  Settings/          Notification, background refresh, and account settings
 ```
 
 ### Key Components
@@ -110,10 +127,12 @@ xcodebuild -project SwiftGMessages.xcodeproj -scheme SwiftGMessages \
 xcodebuild -project SwiftGMessages.xcodeproj -scheme SwiftGMessages \
   -destination 'platform=macOS' test -only-testing:SwiftGMessagesTests
 
-# Run UI tests
-xcodebuild -project SwiftGMessages.xcodeproj -scheme SwiftGMessages \
-  -destination 'platform=macOS' test -only-testing:SwiftGMessagesUITests
+# Test the protocol library
+swift test --package-path Vendor/swift-gmessages
 ```
+
+GitHub Actions runs the tests and builds an unsigned `.ipa` on every push, so no Mac is needed. Sign
+the `.ipa` with your own certificate to install it.
 
 ## Permissions
 
@@ -128,4 +147,6 @@ The app requests the following entitlements:
 
 ## License
 
-This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
+The app's own code is licensed under the MIT License; see [LICENSE](LICENSE). The protocol library in
+`Vendor/swift-gmessages/` and the BotGuard scripts are AGPL-3.0, so an app built from this repository
+as a whole has to be distributed under the terms of the AGPL.
