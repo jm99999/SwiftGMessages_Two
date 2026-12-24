@@ -574,6 +574,8 @@ public nonisolated struct Authentication_GaiaPairingRequestContainer: Sendable {
 
   public var proposedKeyDerivationVersion: Int32 = 0
 
+  public var privateAPIConfirmation: String = String()
+
   public var unknownFields = SwiftProtobuf.UnknownStorage()
 
   public init() {}
@@ -1868,7 +1870,7 @@ nonisolated extension Authentication_SignInGaiaResponse.DeviceData.DeviceWrapper
 
 nonisolated extension Authentication_GaiaPairingRequestContainer: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = _protobuf_package + ".GaiaPairingRequestContainer"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}pairingAttemptID\0\u{1}browserDetails\0\u{1}startTimestamp\0\u{1}data\0\u{1}proposedVerificationCodeVersion\0\u{1}proposedKeyDerivationVersion\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}pairingAttemptID\0\u{1}browserDetails\0\u{1}startTimestamp\0\u{1}data\0\u{1}proposedVerificationCodeVersion\0\u{1}proposedKeyDerivationVersion\0\u{2}\u{2}privateAPIConfirmation\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1882,6 +1884,7 @@ nonisolated extension Authentication_GaiaPairingRequestContainer: SwiftProtobuf.
       case 4: try { try decoder.decodeSingularBytesField(value: &self.data) }()
       case 5: try { try decoder.decodeSingularInt32Field(value: &self.proposedVerificationCodeVersion) }()
       case 6: try { try decoder.decodeSingularInt32Field(value: &self.proposedKeyDerivationVersion) }()
+      case 8: try { try decoder.decodeSingularStringField(value: &self.privateAPIConfirmation) }()
       default: break
       }
     }
@@ -1910,6 +1913,9 @@ nonisolated extension Authentication_GaiaPairingRequestContainer: SwiftProtobuf.
     if self.proposedKeyDerivationVersion != 0 {
       try visitor.visitSingularInt32Field(value: self.proposedKeyDerivationVersion, fieldNumber: 6)
     }
+    if !self.privateAPIConfirmation.isEmpty {
+      try visitor.visitSingularStringField(value: self.privateAPIConfirmation, fieldNumber: 8)
+    }
     try unknownFields.traverse(visitor: &visitor)
   }
 
@@ -1920,6 +1926,7 @@ nonisolated extension Authentication_GaiaPairingRequestContainer: SwiftProtobuf.
     if lhs.data != rhs.data {return false}
     if lhs.proposedVerificationCodeVersion != rhs.proposedVerificationCodeVersion {return false}
     if lhs.proposedKeyDerivationVersion != rhs.proposedKeyDerivationVersion {return false}
+    if lhs.privateAPIConfirmation != rhs.privateAPIConfirmation {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

@@ -92,6 +92,13 @@ final class LibGMTests: XCTestCase {
         XCTAssertEqual(fromPBLite.inner.botGuardToken.snapshot, "snapshot-value")
     }
 
+    func testGaiaFinishContainerCarriesPrivateAPIConfirmation() throws {
+        var container = Authentication_GaiaPairingRequestContainer()
+        container.privateAPIConfirmation = "ack"
+        let round = try Authentication_GaiaPairingRequestContainer(serializedBytes: container.serializedBytes() as [UInt8])
+        XCTAssertEqual(round.privateAPIConfirmation, "ack")
+    }
+
     func testPairingRequestsHaveTheirOwnTimeouts() {
         let configuration = GMClientConfiguration.default
         XCTAssertEqual(SessionHandler.hardTimeout(for: .createGaiaPairingClientInit, configuration: configuration), 20)

@@ -778,6 +778,9 @@ public actor GMClient {
         if action == .createGaiaPairingClientInit {
             reqContainer.proposedVerificationCodeVersion = 1
             reqContainer.proposedKeyDerivationVersion = 1
+        } else if action == .createGaiaPairingClientFinished {
+            // Google requires this acknowledgement on the finish message (matches mautrix).
+            reqContainer.privateAPIConfirmation = "This is an undocumented API. Use or access of undocumented Google APIs without express authorization is prohibited per the Google API Terms of Service (https://developers.google.com/terms)."
         }
 
         let msgType: Rpc_MessageType = (action == .createGaiaPairingClientFinished) ? .bugleMessage : .gaia2
