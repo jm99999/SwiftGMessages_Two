@@ -495,6 +495,13 @@ public actor GMClient {
             throw PairingError.noCookies
         }
 
+        // Match mautrix's sequence: a first call without the attestation token (which Google
+        // rejects with error 49) registers this session's key, then the real call carries the
+        // BotGuard token. Google appears to validate the token against that first call.
+        if botGuard != nil {
+            _ = try? await signInGaiaGetToken(botGuard: nil)
+        }
+
         // Sign in to Gaia and get token
         let sigResp = try await signInGaiaGetToken(botGuard: botGuard)
         let selectionIndex = deviceSelectionIndex ?? gaiaHackyDeviceSwitcher
