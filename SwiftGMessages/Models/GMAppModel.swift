@@ -21,6 +21,11 @@ nonisolated protocol GMClientProtocol: AnyObject, Sendable {
     func connectBackground() async throws
 
     func startLogin() async throws -> String
+    /// Starts Google account pairing and returns the emoji to tap on the phone.
+    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String
+    /// Waits for the emoji to be tapped on the phone.
+    func finishGooglePairing() async throws
+    func cancelGooglePairing() async
     func saveAuthData(to store: AuthDataStore) async throws
     func unpair() async throws
 
@@ -77,6 +82,7 @@ nonisolated protocol GMClientProtocol: AnyObject, Sendable {
 
 actor GMLiveClient: GMClientProtocol {
     private let client: GMClient
+    private var googlePairingSession: PairingSession?
 
     init(client: GMClient) {
         self.client = client
@@ -97,6 +103,30 @@ actor GMLiveClient: GMClientProtocol {
 
     func startLogin() async throws -> String {
         try await client.startLogin()
+    }
+
+    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String {
+        await client.authData.setCookies(cookies)
+        _ = try await GMPairingStepError.run(.config) { try await client.fetchConfig() }
+        let (emoji, session) = try await GMPairingStepError.run(.start) {
+            try await client.startGaiaPairing(botGuard: botGuard)
+        }
+        googlePairingSession = session
+        return emoji
+    }
+
+    func finishGooglePairing() async throws {
+        guard let session = googlePairingSession else { throw PairingError.missingInitPayload }
+        _ = try await GMPairingStepError.run(.confirm) {
+            try await client.finishGaiaPairing(session: session)
+        }
+        googlePairingSession = nil
+    }
+
+    func cancelGooglePairing() async {
+        guard let session = googlePairingSession else { return }
+        googlePairingSession = nil
+        try? await client.cancelGaiaPairing(session: session)
     }
 
     func saveAuthData(to store: AuthDataStore) async throws {
@@ -284,6 +314,9 @@ final class GMAppModel: ObservableObject {
 
     // Pairing
     @Published var pairingQRCodeURL: String?
+    @Published private(set) var pairingEmoji: String?
+    /// Details of the last failed Google pairing attempt, safe to share.
+    @Published private(set) var pairingReport: String?
     @Published var pairingStatusText: String = ""
 
     // Main UI
@@ -313,6 +346,7 @@ final class GMAppModel: ObservableObject {
 
     private var client: (any GMClientProtocol)?
     private var eventTask: Task<Void, Never>?
+    private var googlePairingTask: Task<Void, Never>?
     private var reconnectTask: Task<Void, Never>?
     private var refreshConversationsTask: Task<Void, Never>?
     private var refreshMessagesTask: Task<Void, Never>?
@@ -471,7 +505,7 @@ final class GMAppModel: ObservableObject {
         errorMessage = nil
         typingIndicatorText = nil
 
-        pairingQRCodeURL = nil
+        await stopPairingAttempt()
         pairingStatusText = "Requesting QR code..."
         connectionStatusText = ""
         screen = .pairing
@@ -500,6 +534,124 @@ final class GMAppModel: ObservableObject {
             pairingStatusText = ""
             errorMessage = "Pairing failed: \(error.localizedDescription)"
             GMLog.error(.app, "Pairing failed: \(error.localizedDescription)")
+        }
+    }
+
+    /// Pairs using cookies from a signed-in Google account, then waits for the phone's emoji prompt.
+    func startGooglePairing(credentials: GooglePairingCredentials) {
+        googlePairingTask?.cancel()
+        googlePairingTask = Task { [weak self] in
+            await self?.runGooglePairing(
+                cookies: credentials.cookies,
+                botGuard: credentials.botGuard,
+                attestationNote: credentials.attestationNote
+            )
+        }
+    }
+
+    func cancelPairing() async {
+        googlePairingTask?.cancel()
+        googlePairingTask = nil
+        await stopPairingAttempt()
+        try? store.delete()
+        pairingStatusText = ""
+        screen = .needsPairing
+        GMLog.info(.app, "Pairing cancelled")
+    }
+
+    private func runGooglePairing(
+        cookies: [String: String],
+        botGuard: GMBotGuardToken?,
+        attestationNote: String? = nil
+    ) async {
+        errorMessage = nil
+        pairingReport = nil
+        typingIndicatorText = nil
+        await stopPairingAttempt()
+        guard !Task.isCancelled else { return }
+
+        connectionStatusText = ""
+        pairingStatusText = "Contacting your phone..."
+        screen = .pairing
+        GMLog.info(.app, "Start Google account pairing")
+
+        let newClient = await clientFactory.makeClient(
+            eventHandler: eventHandler,
+            autoReconnectAfterPairing: false
+        )
+        client = newClient
+
+        do {
+            let emoji = try await newClient.startGooglePairing(cookies: cookies, botGuard: botGuard)
+            guard !Task.isCancelled else {
+                await newClient.cancelGooglePairing()
+                await newClient.disconnect()
+                return
+            }
+            pairingEmoji = emoji
+            pairingStatusText = "Waiting for you to tap the emoji..."
+
+            // The pairSuccessful event saves the session and moves to the ready screen.
+            try await newClient.finishGooglePairing()
+            pairingEmoji = nil
+        } catch {
+            await newClient.cancelGooglePairing()
+            await newClient.disconnect()
+            // A cancelled attempt has already been cleaned up by whoever cancelled it.
+            guard !Task.isCancelled else { return }
+            client = nil
+            pairingEmoji = nil
+            pairingStatusText = ""
+            screen = .needsPairing
+            pairingReport = GMPairingReport.make(
+                for: error, cookies: cookies, hadBotGuard: botGuard != nil, attestationNote: attestationNote
+            )
+            errorMessage = Self.googlePairingErrorMessage(for: error)
+            GMLog.error(.app, "Google account pairing failed: \(error.localizedDescription)")
+        }
+    }
+
+    private func stopPairingAttempt() async {
+        pairingQRCodeURL = nil
+        pairingEmoji = nil
+        if let previous = client {
+            client = nil
+            await previous.cancelGooglePairing()
+            await previous.disconnect()
+        }
+    }
+
+    nonisolated static func googlePairingErrorMessage(for error: Error) -> String {
+        let error = (error as? GMPairingStepError)?.underlying ?? error
+        switch error {
+        case PairingError.noDevicesFound:
+            return "No phone found on this Google account. On your phone, open Google Messages, tap your profile picture, choose Device pairing and sign in with the same account."
+        case PairingError.pairingInitTimeout:
+            return "Your phone didn't respond. Make sure it's online, open Google Messages on it, and try again."
+        case PairingError.incorrectEmoji:
+            return "A different emoji was tapped on the phone. Try again."
+        case PairingError.pairingCancelled:
+            return "Pairing was cancelled on the phone."
+        case PairingError.pairingTimeout:
+            return "Pairing timed out. Try again and tap the emoji on your phone."
+        case let httpError as GMHTTPError where httpError.googleErrorCode == 49:
+            return "Google asked for a security check that this app can't complete. Opening Google Messages on your phone and trying again later sometimes works. (Google code 49)"
+        case let httpError as GMHTTPError where httpError.isPermissionDenied:
+            let code = httpError.googleErrorCode.map(String.init) ?? "none"
+            return "Google didn't allow this account to pair. This can happen with work, school and supervised accounts, so try a personal Google account. (Google code \(code))"
+        default:
+            return "Pairing failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Google replaces session cookies over time, so save the current ones before the app can be
+    /// suspended. Otherwise the next launch would use stale cookies.
+    private func persistSession() async {
+        guard screen == .ready, let client else { return }
+        do {
+            try await client.saveAuthData(to: store)
+        } catch {
+            GMLog.warn(.app, "Failed to save session: \(error.localizedDescription)")
         }
     }
 
@@ -596,6 +748,7 @@ final class GMAppModel: ObservableObject {
             restartBackgroundSyncSchedulerIfNeeded()
         case .background:
             GMLog.debug(.app, "Scene phase background")
+            await persistSession()
             restartBackgroundSyncSchedulerIfNeeded()
         @unknown default:
             break
@@ -1884,8 +2037,11 @@ final class GMAppModel: ObservableObject {
             return true
         }
         if let httpError = error as? GMHTTPError {
-            if case .httpError(let statusCode, _) = httpError {
+            switch httpError {
+            case .httpError(let statusCode, _), .requestError(let statusCode, _, _):
                 return isAuthInvalidatingStatusCode(statusCode)
+            case .invalidResponse:
+                return false
             }
         }
         if let urlError = error as? URLError, urlError.code == .userAuthenticationRequired {
@@ -1957,6 +2113,8 @@ final class GMAppModel: ObservableObject {
             pairingStatusText = "Finalizing pairing..."
             // Give the phone time to persist the pair data, then reconnect as a normal session.
             try? await Task.sleep(nanoseconds: 2_000_000_000)
+            // Pairing may have been cancelled in the meantime.
+            guard client != nil else { return }
             do {
                 try await client?.reconnect()
                 screen = .ready
@@ -1974,7 +2132,7 @@ final class GMAppModel: ObservableObject {
             }
 
         case .gaiaPairingEmoji:
-            // Not currently surfaced in the UI.
+            // runGooglePairing shows the emoji it gets back from the client.
             break
 
         case .message(let msg, let isOld):

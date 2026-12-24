@@ -10,6 +10,7 @@ struct PairingRootView: View {
     @EnvironmentObject private var model: GMAppModel
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @Environment(\.openURL) private var openURL
+    @State private var isShowingGoogleSignIn = false
 
     var body: some View {
         ZStack {
@@ -31,7 +32,20 @@ struct PairingRootView: View {
                 }
 
                 Group {
-                    if let url = model.pairingQRCodeURL, !url.isEmpty {
+                    if let emoji = model.pairingEmoji {
+                        VStack(spacing: 14) {
+                            Text(emoji)
+                                .font(.system(size: 110))
+                                .accessibilityLabel("Pairing emoji: \(emoji)")
+                            Text("Tap this emoji on your phone")
+                                .font(.headline)
+                            Text("Open Google Messages on your phone if the prompt doesn't appear by itself.")
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 460)
+                            cancelButton
+                        }
+                    } else if let url = model.pairingQRCodeURL, !url.isEmpty {
                         QRCodeView(text: url)
                             .frame(width: qrCodeSize, height: qrCodeSize)
                             .padding(12)
@@ -65,33 +79,62 @@ struct PairingRootView: View {
                             }
                         }
                         .frame(maxWidth: 560)
+                        cancelButton
+                    } else if model.screen == .pairing {
+                        VStack(spacing: 14) {
+                            ProgressView()
+                            cancelButton
+                        }
                     } else {
                         VStack(spacing: 12) {
                             Text("Not paired")
                                 .font(.headline)
-                            #if os(iOS)
-                            Text("Tap Start Pairing, then scan the QR code in the Google Messages app on your phone.")
+                            Text("Sign in with the Google account you use in Google Messages on your phone. Your phone will then ask you to tap a matching emoji.")
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
-                                .frame(maxWidth: 560)
-                            #else
-                            Text("Click Start Pairing, then scan the QR code in the Google Messages app on your phone.")
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.center)
-                                .frame(maxWidth: 560)
-                            #endif
+                                .frame(maxWidth: 460)
 
                             Button {
-                                Task { await model.startPairing() }
+                                isShowingGoogleSignIn = true
                             } label: {
-                                Text("Start Pairing")
+                                Text("Sign in with Google")
                                     .frame(minWidth: 160)
                             }
                             .buttonStyle(.borderedProminent)
                             .tint(IMStyle.outgoingBubble)
                             .controlSize(.large)
+
+                            Button("Use a QR code instead") {
+                                Task { await model.startPairing() }
+                            }
+                            .font(.footnote)
+                            Text("Google has stopped QR pairing in the US.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
+                }
+
+                if let report = model.pairingReport {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("Error details").font(.headline)
+                            Spacer()
+                            Button {
+                                copyToClipboard(report)
+                            } label: {
+                                Label("Copy", systemImage: "doc.on.doc")
+                            }
+                            ShareLink(item: report)
+                        }
+                        Text(report)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(16)
+                    .frame(maxWidth: 620)
+                    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                 }
 
                 if !model.pairingStatusText.isEmpty {
@@ -104,6 +147,17 @@ struct PairingRootView: View {
                     .frame(minHeight: proxy.size.height)
                 }
             }
+        }
+        .sheet(isPresented: $isShowingGoogleSignIn) {
+            GoogleSignInView { credentials in
+                model.startGooglePairing(credentials: credentials)
+            }
+        }
+    }
+
+    private var cancelButton: some View {
+        Button("Cancel", role: .cancel) {
+            Task { await model.cancelPairing() }
         }
     }
 

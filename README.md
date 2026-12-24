@@ -2,9 +2,17 @@
 
 A native macOS and iOS client for Google Messages. Pair your Android phone and access your text conversations from your Mac or iPad with full RCS support.
 
+> **This fork fixes Google account pairing.** Google has retired QR-code pairing (in the US and
+> elsewhere) and now requires a Google-account sign-in plus a BotGuard attestation token on the
+> pairing request. Upstream SwiftGMessages only implemented the old QR flow and fails with
+> `error 49` ("The caller does not have permission"). This fork adds the full Google-account flow:
+> in-app Google sign-in, BotGuard attestation run in a WebView (with the one cross-site call made
+> natively so WebKit does not block it), and the `privateAPIConfirmation` field Google now requires
+> on the pairing finish message. Pairing works end to end on iPadOS/iOS 26.
+
 ## Features
 
-- **Phone Pairing** - Scan a QR code to link your Android phone
+- **Phone Pairing** - Sign in with your Google account and confirm an emoji on your phone (Google account pairing; QR pairing has been retired by Google)
 - **Real-Time Sync** - Conversations and messages stay up to date via live event stream
 - **Send & Receive** - Text messages, media attachments, and voice recordings
 - **Reactions & Read Receipts** - React to messages, see typing indicators and read status
@@ -25,8 +33,8 @@ A native macOS and iOS client for Google Messages. Pair your Android phone and a
 ### Build from Source
 
 ```bash
-git clone https://github.com/mweinbach/SwiftGMessages.git
-cd SwiftGMessages
+git clone https://github.com/jm99999/SwiftGMessages_Two.git
+cd SwiftGMessages_Two
 open SwiftGMessages.xcodeproj
 ```
 
@@ -34,10 +42,32 @@ Build and run the `SwiftGMessages` scheme targeting your platform of choice.
 
 ### Pairing
 
-1. Open the app on your Mac or iPad
-2. On your Android phone, open Google Messages and go to **Device pairing**
-3. Scan the QR code displayed in the app
-4. Your conversations will sync automatically
+1. On your Android phone, open Google Messages, tap your profile picture, and open **Device pairing**. Make sure you are signed in to your Google account there.
+2. Open the app on your Mac or iPad and tap **Sign in with Google**.
+3. Sign in with the same Google account. The app completes Google's security check (BotGuard) automatically.
+4. When an emoji appears, tap the matching one on your phone **promptly** (the handshake has a short timeout).
+5. Your conversations will sync automatically.
+
+> QR pairing is kept only as a legacy fallback and no longer works for most accounts.
+
+### How Google account pairing works here
+
+The old QR flow is gone; Google now gates pairing behind a BotGuard attestation. This fork:
+
+1. Signs you in on Google's real page in a `WKWebView` and keeps the session cookies.
+2. On `messages.google.com`, runs Google's own BotGuard script to mint a genuine attestation token.
+   The one cross-site call (to `waa-pa.googleapis.com`) is made from native `URLSession`, because
+   WebKit blocks cross-site requests from the page; everything else stays in the page.
+3. Sends the token (with `isRetry=1`, after a first no-token call, matching the reference bridge) on
+   the Gaia sign-in request, then completes the UKEY2 emoji handshake — including the
+   `privateAPIConfirmation` field Google requires on the finish message.
+
+The attestation token is only needed at pairing. Afterwards the saved session is reused, so the
+WebView step does not run again in normal use.
+
+The Google Messages protocol client lives in `Vendor/swift-gmessages/` (a vendored, patched copy of
+[swift-gmessages](https://github.com/mweinbach/swift-gmessages); see `Vendor/README.md` for the
+local changes, several ported from [mautrix-gmessages](https://github.com/mautrix/gmessages)).
 
 ## Architecture
 
