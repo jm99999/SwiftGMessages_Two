@@ -1,6 +1,7 @@
 import Foundation
 import GMProto
 import LibGM
+import SwiftUI
 import Testing
 @testable import SwiftGMessages
 
