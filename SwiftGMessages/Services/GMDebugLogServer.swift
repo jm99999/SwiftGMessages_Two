@@ -12,9 +12,10 @@ import Network
 /// Watch it with: `while :; do curl -s "http://IP:PORT/tail?since=$S&token=T"; done` (see Settings for
 /// the exact URL). Logs contain IDs, counts and timings — not message text — but keep this off unless
 /// you are actively debugging.
-final class GMDebugLogServer: @unchecked Sendable {
+nonisolated final class GMDebugLogServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "gm.debug.logserver")
     private var listener: NWListener?
+    private var isWanted = false
     private let token: String
     let port: UInt16
 
@@ -25,27 +26,63 @@ final class GMDebugLogServer: @unchecked Sendable {
 
     func start() {
         queue.async { [weak self] in
-            guard let self, self.listener == nil else { return }
-            do {
-                let params = NWParameters.tcp
-                params.allowLocalEndpointReuse = true
-                let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: self.port)!)
-                listener.newConnectionHandler = { [weak self] conn in
-                    self?.accept(conn)
-                }
-                listener.start(queue: self.queue)
-                self.listener = listener
-                GMLog.info(.app, "Debug log server listening on :\(self.port)")
-            } catch {
-                GMLog.error(.app, "Debug log server failed to start: \(error.localizedDescription)")
-            }
+            guard let self else { return }
+            self.isWanted = true
+            self.listen()
         }
     }
 
     func stop() {
         queue.async { [weak self] in
+            self?.isWanted = false
             self?.listener?.cancel()
             self?.listener = nil
+        }
+    }
+
+    /// Opens the port again. After iOS has paused the app, the old listener can hold the port without
+    /// ever answering, and doesn't report that as a failure.
+    func restart() {
+        queue.async { [weak self] in
+            guard let self, self.isWanted else { return }
+            guard let old = self.listener else { return self.listen() }
+            // Open the new one only once the old one has let go of the port.
+            self.listener = nil
+            old.stateUpdateHandler = { [weak self] state in
+                if case .cancelled = state { self?.listen() }
+            }
+            old.cancel()
+        }
+    }
+
+    /// Runs on `queue`.
+    private func listen() {
+        guard isWanted, listener == nil else { return }
+        do {
+            let params = NWParameters.tcp
+            params.allowLocalEndpointReuse = true
+            let listener = try NWListener(using: params, on: NWEndpoint.Port(rawValue: port)!)
+            listener.newConnectionHandler = { [weak self] conn in
+                self?.accept(conn)
+            }
+            listener.stateUpdateHandler = { [weak self, weak listener] state in
+                guard let self, let listener, self.listener === listener else { return }
+                switch state {
+                case .ready:
+                    GMLog.info(.app, "Debug log server listening on :\(self.port)")
+                case .failed(let error):
+                    GMLog.warn(.app, "Debug log server stopped: \(error.localizedDescription)")
+                    self.listener = nil
+                    listener.cancel()
+                    self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.listen() }
+                default:
+                    break
+                }
+            }
+            self.listener = listener
+            listener.start(queue: queue)
+        } catch {
+            GMLog.error(.app, "Debug log server failed to start: \(error.localizedDescription)")
         }
     }
 

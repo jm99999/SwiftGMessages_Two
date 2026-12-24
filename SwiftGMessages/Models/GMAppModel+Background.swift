@@ -84,8 +84,8 @@ extension GMAppModel {
         )
         backgroundSyncHistory = Array(([record] + backgroundSyncHistory).prefix(20))
         GMBackgroundSyncRecord.saveHistory(backgroundSyncHistory)
-        await saveState()
         GMLog.info(.network, "Background sync done seconds=\(String(format: "%.1f", record.seconds)) messages=\(messages.count) notified=\(count) problem=\(problem ?? "none")")
+        await saveState()
         return problem == nil
     }
 

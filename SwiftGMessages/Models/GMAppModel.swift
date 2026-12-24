@@ -465,6 +465,7 @@ final class GMAppModel: ObservableObject {
         guard isAppActive, screen == .ready, let client else { return }
 
         if isReturning {
+            debugLogServer?.restart()
             updateDebugServer()
             if hasClosedConnection {
                 await connect()
@@ -501,6 +502,9 @@ final class GMAppModel: ObservableObject {
             guard let self, self.isInBackground else { return }
             self.stopConnecting()
             self.hasClosedConnection = true
+            self.debugLogServer?.stop()
+            self.debugLogServer = nil
+            GMLog.saveNow()
         }
         await saveState()
 
@@ -524,6 +528,7 @@ final class GMAppModel: ObservableObject {
     /// Google replaces session cookies over time, so save the current ones before the app can be
     /// suspended. Otherwise the next launch would use stale cookies.
     func saveState() async {
+        defer { GMLog.saveNow() }
         await cache.flushAll()
         await cache.saveDrafts(drafts)
         guard screen != .pairing, screen != .needsPairing, let client else { return }
@@ -952,6 +957,34 @@ final class GMAppModel: ObservableObject {
     // MARK: - Debug log server
 
     /// Starts or stops the opt-in LAN log server from the stored preference, and refreshes its URL.
+    /// The log to send to someone who is helping: what the app looks like now, then the recent lines.
+    /// It has IDs, counts and timings, but no message text, names or numbers.
+    func logReport(lineLimit: Int? = nil) -> String {
+        let now = Date()
+        let info = Bundle.main.infoDictionary
+        let version = info?["CFBundleShortVersionString"] as? String ?? "?"
+        let build = info?["CFBundleVersion"] as? String ?? "?"
+        var report = [
+            "SwiftGMessages log",
+            "Exported: \(now.formatted(.iso8601)) = [\(String(format: "%.3f", now.timeIntervalSince1970))]",
+            "Version: \(version) (\(build)), system \(ProcessInfo.processInfo.operatingSystemVersionString)",
+            "Connection: \(connectionStatusText)",
+            "Conversations: \(conversations.count), contacts: \(contacts.count), SIMs: \(sims.count)",
+            "Background checks: \(backgroundSyncHistory.count)",
+        ]
+        report += backgroundSyncHistory.map { record in
+            "  \(record.startedAt.formatted(.iso8601)) \(record.trigger.rawValue)"
+                + " \(String(format: "%.1f", record.seconds))s notified=\(record.notificationCount)"
+                + " problem=\(record.problem ?? "none")"
+        }
+        var lines = GMLog.linesSince(0).lines
+        if let lineLimit, lines.count > lineLimit {
+            report.append("Showing the last \(lineLimit) of \(lines.count) lines")
+            lines = lines.suffix(lineLimit)
+        }
+        return (report + [""] + lines).joined(separator: "\n") + "\n"
+    }
+
     func updateDebugServer() {
         guard UserDefaults.standard.bool(forKey: GMPreferences.debugServerEnabled) else {
             debugLogServer?.stop()

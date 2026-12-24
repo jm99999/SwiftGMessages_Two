@@ -81,6 +81,11 @@ This app has no push server, so there are no instant alerts while it's in the ba
 Settings > Web Push can register your own Web Push endpoint with Google. That is for forwarding to a
 server you run; the app itself can't receive those pushes.
 
+### Reporting a problem
+
+Settings > Log can copy the recent log or share all of it as a text file. It has times, counts and
+shortened IDs, but no message text, names or phone numbers.
+
 ### Good to know
 
 This is an unofficial client. It uses the protocol of Google Messages for web, and presents itself to

@@ -599,6 +599,32 @@ extension GMBackendComplianceTests {
         UserDefaults.standard.removeObject(forKey: GMPreferences.backgroundRefreshEnabled)
     }
 
+    // MARK: - Log
+
+    @Test
+    func logSurvivesARestartAndCanBeExported() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("GMLog-\(UUID().uuidString).log")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let earlier = "earlier-\(UUID().uuidString)"
+        try Data("[1.000] [app] INFO: \(earlier)\n".utf8).write(to: url)
+        GMLog.keepOnDisk(at: url)
+        let later = "later-\(UUID().uuidString)"
+        GMLog.info(.app, later)
+        GMLog.saveNow()
+        let saved = try String(contentsOf: url, encoding: .utf8)
+        #expect(saved.contains(earlier))
+        #expect(saved.contains(later))
+
+        let setup = try Setup()
+        let report = setup.model.logReport()
+        #expect(report.hasPrefix("SwiftGMessages log\n"))
+        #expect(report.contains(earlier))
+        #expect(report.contains(later))
+        let short = setup.model.logReport(lineLimit: 1)
+        #expect(short.contains("Showing the last 1 of"))
+        #expect(!short.contains(earlier))
+    }
+
     // MARK: - Cache
 
     @Test

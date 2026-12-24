@@ -18,6 +18,11 @@ struct SwiftGMessagesApp: App {
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        if let folder = try? FileManager.default.url(
+            for: .cachesDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+        ) {
+            GMLog.keepOnDisk(at: folder.appendingPathComponent("SwiftGMessages-recent.log"))
+        }
         let model = GMAppModel()
         _model = StateObject(wrappedValue: model)
         GMNotificationDelegate.shared.onOpenConversation = { model.openConversationFromNotification($0) }

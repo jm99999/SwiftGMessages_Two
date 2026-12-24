@@ -1,9 +1,13 @@
+import CoreTransferable
 import GMProto
 import SwiftUI
+import UniformTypeIdentifiers
 import UserNotifications
 
 #if os(iOS)
 import UIKit
+#else
+import AppKit
 #endif
 
 struct SettingsView: View {
@@ -26,6 +30,7 @@ struct SettingsView: View {
     @AppStorage(GMPreferences.backgroundRefreshEnabled) private var backgroundRefreshEnabled: Bool = true
 
     @State private var isConfirmingLogout = false
+    @State private var didCopyLog = false
     @State private var systemNotificationStatus: UNAuthorizationStatus = .notDetermined
 
     var body: some View {
@@ -156,6 +161,34 @@ struct SettingsView: View {
                 }
             }
 
+            Section {
+                Button {
+                    copyToClipboard(model.logReport(lineLimit: 500))
+                    didCopyLog = true
+                } label: {
+                    Label(
+                        didCopyLog ? "Copied" : "Copy Recent Log",
+                        systemImage: didCopyLog ? "checkmark" : "doc.on.doc"
+                    )
+                }
+                .task(id: didCopyLog) {
+                    guard didCopyLog else { return }
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    didCopyLog = false
+                }
+
+                ShareLink(
+                    item: GMLogFile(makeText: { await model.logReport() }),
+                    preview: SharePreview("SwiftGMessages log", image: Image(systemName: "doc.text"))
+                ) {
+                    Label("Share Full Log as a File", systemImage: "square.and.arrow.up")
+                }
+            } header: {
+                Text("Log")
+            } footer: {
+                Text("For reporting a problem. The log has times, counts and shortened IDs, but no message text, names or phone numbers.")
+            }
+
             Section("Debug") {
                 LabeledContent("Connection") { Text(model.connectionStatusText.isEmpty ? "Unknown" : model.connectionStatusText) }
                 LabeledContent("Current folder") { Text(model.conversationFolder.title) }
@@ -216,6 +249,15 @@ struct SettingsView: View {
         }
     }
 
+    private func copyToClipboard(_ string: String) {
+        #if os(iOS)
+        UIPasteboard.general.string = string
+        #else
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(string, forType: .string)
+        #endif
+    }
+
     private func ensureNotificationPermission() async {
         await GMNotifications.requestAuthorizationIfNeeded()
         systemNotificationStatus = await GMNotifications.authorizationStatus()
@@ -263,6 +305,19 @@ struct SettingsView: View {
         }
     }
     #endif
+}
+
+/// The log as a text file, written only once it's really shared.
+private nonisolated struct GMLogFile: Transferable {
+    let makeText: @MainActor @Sendable () async -> String
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .plainText) { file in
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftGMessages-log.txt")
+            try await Data(file.makeText().utf8).write(to: url, options: .atomic)
+            return SentTransferredFile(url)
+        }
+    }
 }
 
 #Preview("Settings", traits: .fixedLayout(width: 720, height: 760)) {
