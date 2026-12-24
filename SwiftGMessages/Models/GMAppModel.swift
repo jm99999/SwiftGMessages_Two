@@ -350,6 +350,9 @@ final class GMAppModel: ObservableObject {
     private var reconnectTask: Task<Void, Never>?
     private var refreshConversationsTask: Task<Void, Never>?
     private var loadMoreConversationsTask: Task<Void, Never>?
+    private var debugLogServer: GMDebugLogServer?
+    private static let debugServerPort: UInt16 = 8699
+    @Published private(set) var debugServerURL: String?
     private var refreshMessagesTask: Task<Void, Never>?
     private var pushRegistrationTask: Task<Void, Never>?
     private var backgroundSyncSchedulerTask: Task<Void, Never>?
@@ -500,6 +503,31 @@ final class GMAppModel: ObservableObject {
         }
 
         restartBackgroundSyncSchedulerIfNeeded()
+        updateDebugServer()
+    }
+
+    /// Starts or stops the opt-in LAN log server from the stored preference, and refreshes its URL.
+    func updateDebugServer() {
+        let enabled = UserDefaults.standard.bool(forKey: GMPreferences.debugServerEnabled)
+        if enabled {
+            if debugLogServer == nil {
+                var token = UserDefaults.standard.string(forKey: GMPreferences.debugServerToken) ?? ""
+                if token.isEmpty {
+                    token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12)).lowercased()
+                    UserDefaults.standard.set(token, forKey: GMPreferences.debugServerToken)
+                }
+                let server = GMDebugLogServer(port: Self.debugServerPort, token: token)
+                server.start()
+                debugLogServer = server
+            }
+            let ip = GMDebugLogServer.lanIPAddress() ?? "<device-ip>"
+            let token = UserDefaults.standard.string(forKey: GMPreferences.debugServerToken) ?? ""
+            debugServerURL = "http://\(ip):\(Self.debugServerPort)/logs?token=\(token)"
+        } else {
+            debugLogServer?.stop()
+            debugLogServer = nil
+            debugServerURL = nil
+        }
     }
 
     func startPairing() async {

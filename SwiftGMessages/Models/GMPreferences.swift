@@ -19,6 +19,10 @@ enum GMPreferences {
     static let linkPreviewsEnabled = "gm_pref_link_previews_enabled"
     static let autoLoadLinkPreviews = "gm_pref_auto_load_link_previews"
 
+    // Debug
+    static let debugServerEnabled = "gm_pref_debug_server_enabled"
+    static let debugServerToken = "gm_pref_debug_server_token"
+
     // Backend / push sync
     static let pushConfigurationJSON = "gm_pref_push_configuration_json"
     static let pushRegistrationStatus = "gm_pref_push_registration_status"
@@ -40,6 +44,8 @@ enum GMPreferences {
 
             linkPreviewsEnabled: true,
             autoLoadLinkPreviews: true,
+
+            debugServerEnabled: false,
 
             pushConfigurationJSON: "{}",
             pushRegistrationStatus: "",

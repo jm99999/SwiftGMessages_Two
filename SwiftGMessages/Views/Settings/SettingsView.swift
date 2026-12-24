@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage(GMPreferences.autoLoadImagePreviews) private var autoLoadImagePreviews: Bool = true
     @AppStorage(GMPreferences.linkPreviewsEnabled) private var linkPreviewsEnabled: Bool = true
     @AppStorage(GMPreferences.autoLoadLinkPreviews) private var autoLoadLinkPreviews: Bool = true
+    @AppStorage(GMPreferences.debugServerEnabled) private var debugServerEnabled: Bool = false
 
     @State private var systemNotificationStatus: UNAuthorizationStatus = .notDetermined
 
@@ -164,6 +165,19 @@ struct SettingsView: View {
                 if let version = model.phoneSettings?.bugleVersion, !version.isEmpty {
                     LabeledContent("Bugle version") { Text(version) }
                 }
+
+                Toggle("Serve logs over LAN", isOn: $debugServerEnabled)
+                    .onChange(of: debugServerEnabled) { _, _ in model.updateDebugServer() }
+                if debugServerEnabled {
+                    if let url = model.debugServerURL {
+                        LabeledContent("Log URL") {
+                            Text(url).textSelection(.enabled).font(.caption.monospaced())
+                        }
+                    }
+                    Text("On the same network, open this URL or curl it; use /tail?since=N to follow. Leave off unless debugging — it exposes log lines (IDs and timings, not message text) to your LAN.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Account") {
@@ -180,6 +194,7 @@ struct SettingsView: View {
         #endif
         .task {
             systemNotificationStatus = await GMNotifications.authorizationStatus()
+            model.updateDebugServer()
         }
     }
 
