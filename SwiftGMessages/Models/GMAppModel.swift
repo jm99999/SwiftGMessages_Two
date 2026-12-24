@@ -924,8 +924,10 @@ final class GMAppModel: ObservableObject {
                 )
                 return
             }
-            errorMessage = "Failed to refresh conversations: \(error.localizedDescription)"
-            GMLog.error(.network, "Failed to refresh conversations: \(error.localizedDescription)")
+            // Auto-refresh (startup/foreground/reconnect) failures are transient and the list is
+            // already showing from cache — don't alert, just note it and let the next attempt retry.
+            connectionStatusText = "Reconnecting..."
+            GMLog.warn(.network, "Failed to refresh conversations: \(error.localizedDescription)")
         }
     }
 
@@ -1044,8 +1046,8 @@ final class GMAppModel: ObservableObject {
             ) {
                 return
             }
-            errorMessage = "Failed to load messages: \(error.localizedDescription)"
-            GMLog.error(.network, "Failed to load messages conv=\(shortID(conversationID)): \(error.localizedDescription)")
+            // Messages are shown from cache; a transient load failure shouldn't alert.
+            GMLog.warn(.network, "Failed to load messages conv=\(shortID(conversationID)): \(error.localizedDescription)")
         }
     }
 
@@ -2238,15 +2240,15 @@ final class GMAppModel: ObservableObject {
             handleTypingEvent(data)
 
         case .listenTemporaryError(let error):
+            // Expected when iOS suspends the app and drops the socket; reconnect quietly.
             connectionStatusText = "Reconnecting..."
-            self.errorMessage = "Temporary listen error: \(error.localizedDescription)"
             GMLog.warn(.events, "Event listenTemporaryError: \(error.localizedDescription)")
 
         case .listenFatalError(let error):
+            // The long-poll ended (commonly after backgrounding). Reconnect without alerting.
             scheduleReconnect(reason: "Reconnecting...", baseDelaySeconds: 1, resetAttempts: false)
             connectionStatusText = "Reconnecting..."
-            self.errorMessage = "Fatal listen error: \(error.localizedDescription)"
-            GMLog.error(.events, "Event listenFatalError: \(error.localizedDescription)")
+            GMLog.warn(.events, "Event listenFatalError: \(error.localizedDescription)")
 
         case .listenRecovered:
             connectionStatusText = "Connected"
@@ -2290,8 +2292,9 @@ final class GMAppModel: ObservableObject {
             break
 
         case .requestError(let info):
-            errorMessage = "Request error (\(info.action))"
-            GMLog.error(.events, "Event requestError action=\(info.action)")
+            // Surfaced in the status line, not as a modal alert; these recover on the next request.
+            connectionStatusText = "Reconnecting..."
+            GMLog.warn(.events, "Event requestError action=\(info.action)")
 
         case .httpError(let info):
             if Self.isAuthInvalidatingStatusCode(info.statusCode) {
@@ -2301,8 +2304,8 @@ final class GMAppModel: ObservableObject {
                 )
                 return
             }
-            errorMessage = "HTTP error (\(info.statusCode)) (\(info.action))"
-            GMLog.error(.events, "Event httpError action=\(info.action) status=\(info.statusCode)")
+            connectionStatusText = "Reconnecting..."
+            GMLog.warn(.events, "Event httpError action=\(info.action) status=\(info.statusCode)")
 
         case .authTokenRefreshed:
             do {
