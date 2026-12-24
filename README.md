@@ -17,7 +17,7 @@ A native macOS and iOS client for Google Messages. Pair your Android phone and a
 - **Send & Receive** - Text messages, media attachments, and voice recordings
 - **Reactions & Read Receipts** - React to messages, see typing indicators and read status
 - **Push Notifications** - Configurable push notification support with custom backend endpoint
-- **Background Sync** - Scheduled polling keeps conversations fresh when the app is in the background
+- **Background App Refresh** - iOS `BGAppRefreshTask` opportunistically fetches new messages and posts local notifications while suspended (throttled by iOS; not real-time)
 - **Conversation Management** - Search, archive, mute, and organize conversations
 - **Link Previews** - Automatic link metadata fetching and display
 - **Multi-Platform** - Runs natively on macOS, iOS, and visionOS

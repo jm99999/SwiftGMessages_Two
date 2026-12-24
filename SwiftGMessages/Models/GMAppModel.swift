@@ -829,6 +829,16 @@ final class GMAppModel: ObservableObject {
         await runBackgroundSync(reason: "manual", userInitiated: true)
     }
 
+    /// Entry point for the iOS Background App Refresh task: make sure we're started, then do one
+    /// short background sync that pulls pending messages and posts local notifications for them.
+    func performBackgroundRefresh() async {
+        if !hasStarted {
+            await start()
+        }
+        // Honours the "Enable scheduled background sync" toggle via runBackgroundSync.
+        await runBackgroundSync(reason: "bg_app_refresh", userInitiated: false)
+    }
+
     func selectConversationFolder(_ folder: ConversationFolder) async {
         guard conversationFolder != folder else { return }
         conversationFolder = folder

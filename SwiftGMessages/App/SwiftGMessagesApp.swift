@@ -10,11 +10,16 @@ import UserNotifications
 
 @main
 struct SwiftGMessagesApp: App {
-    @StateObject private var model = GMAppModel()
+    @StateObject private var model: GMAppModel
     @Environment(\.scenePhase) private var scenePhase
 
     init() {
+        let model = GMAppModel()
+        _model = StateObject(wrappedValue: model)
         UNUserNotificationCenter.current().delegate = GMNotificationDelegate.shared
+        #if os(iOS)
+        GMBackgroundRefresh.register(model: model)
+        #endif
     }
 
     var body: some Scene {
@@ -26,6 +31,9 @@ struct SwiftGMessagesApp: App {
                 }
                 .onChange(of: scenePhase) { _, newPhase in
                     Task { await model.handleScenePhaseChange(newPhase) }
+                    #if os(iOS)
+                    if newPhase == .background { GMBackgroundRefresh.schedule() }
+                    #endif
                 }
                 #if os(macOS)
                 .frame(minWidth: 980, minHeight: 640)
