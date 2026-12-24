@@ -16,6 +16,7 @@ nonisolated final class GMDebugLogServer: @unchecked Sendable {
     private let queue = DispatchQueue(label: "gm.debug.logserver")
     private var listener: NWListener?
     private var isWanted = false
+    private var hasReportedFailure = false
     private let token: String
     let port: UInt16
 
@@ -33,10 +34,12 @@ nonisolated final class GMDebugLogServer: @unchecked Sendable {
     }
 
     func stop() {
-        queue.async { [weak self] in
-            self?.isWanted = false
-            self?.listener?.cancel()
-            self?.listener = nil
+        // Not weak: the owner usually lets go of the server right after this, and a listener that isn't
+        // cancelled keeps the port, so that no other can open it.
+        queue.async { [self] in
+            isWanted = false
+            listener?.cancel()
+            listener = nil
         }
     }
 
@@ -69,9 +72,14 @@ nonisolated final class GMDebugLogServer: @unchecked Sendable {
                 guard let self, let listener, self.listener === listener else { return }
                 switch state {
                 case .ready:
+                    self.hasReportedFailure = false
                     GMLog.info(.app, "Debug log server listening on :\(self.port)")
                 case .failed(let error):
-                    GMLog.warn(.app, "Debug log server stopped: \(error.localizedDescription)")
+                    // It tries again every 2 seconds, which would fill the log.
+                    if !self.hasReportedFailure {
+                        self.hasReportedFailure = true
+                        GMLog.warn(.app, "Debug log server stopped: \(error.localizedDescription)")
+                    }
                     self.listener = nil
                     listener.cancel()
                     self.queue.asyncAfter(deadline: .now() + 2) { [weak self] in self?.listen() }

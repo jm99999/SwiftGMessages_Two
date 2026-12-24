@@ -75,12 +75,14 @@ extension GMAppModel {
         GMLog.info(.network, "Refreshed conversations folder=\(folder.rawValue) page=\(page.conversations.count) more=\(page.hasCursor) seconds=\(String(format: "%.1f", Date().timeIntervalSince(start)))")
 
         // Older conversations hardly change, so get them once a day and in the background.
-        if page.hasCursor, !isFolderComplete(folder), loadMoreConversationsTask == nil {
+        if page.hasCursor, !isFolderComplete(folder) {
+            if folderScans[folder]?.isUsable != true { setFolderScan(folder, to: GMFolderScan(newestPage: page)) }
+            guard loadMoreConversationsTask == nil else { return }
             loadMoreConversationsTask = Task(priority: .utility) { [weak self] in
                 // Let the messages, contacts and live connection go first.
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
-                await self?.loadRemainingConversations(after: page, folder: folder)
+                await self?.loadRemainingConversations(folder: folder)
                 if !Task.isCancelled { self?.loadMoreConversationsTask = nil }
             }
         } else if !page.hasCursor {
@@ -98,12 +100,19 @@ extension GMAppModel {
         if folder == .inbox { UserDefaults.standard.set(date, forKey: GMPreferences.inboxCompletedAt) }
     }
 
+    private func setFolderScan(_ folder: ConversationFolder, to scan: GMFolderScan?) {
+        folderScans[folder] = scan
+        if folder == .inbox { GMFolderScan.save(scan) }
+    }
+
     func applyNewestConversations(_ page: Client_ListConversationsResponse, folder: ConversationFolder) {
         guard folder == conversationFolder else { return }
         if page.hasCursor, !Self.reachesKnown(page.conversations, in: conversations) {
             // So much has changed that there may be others between this page and what is saved.
             setFolderCompleted(folder, at: nil)
+            setFolderScan(folder, to: nil)
         }
+        folderScans[folder]?.found.formUnion(page.conversations.map(\.conversationID))
         conversations = Self.mergeNewestPage(
             existing: conversations,
             page: page.conversations,
@@ -117,39 +126,44 @@ extension GMAppModel {
         }
     }
 
-    private func loadRemainingConversations(after newest: Client_ListConversationsResponse, folder: ConversationFolder) async {
+    private func loadRemainingConversations(folder: ConversationFolder) async {
         guard let client else { return }
-        var cursor = newest.cursor
-        let before = Dictionary(conversations.map { ($0.conversationID, $0.lastMessageTimestamp) }) { first, _ in first }
-        var found = Set(newest.conversations.map(\.conversationID))
-        var reachedEnd = false
+        let start = Date()
         for _ in 0..<60 {
+            guard let scan = folderScans[folder] else { return }
             let page: Client_ListConversationsResponse
             do {
-                page = try await client.listConversationsPage(count: 75, folder: folder.requestFolder, cursor: cursor)
+                page = try await client.listConversationsPage(count: 75, folder: folder.requestFolder, cursor: scan.cursor)
             } catch {
-                GMLog.warn(.network, "Background conversation page failed: \(error.localizedDescription)")
+                GMLog.info(.network, "Older conversations stopped at \(scan.found.count), will go on later: \(error.localizedDescription)")
                 return
             }
             guard !Task.isCancelled, conversationFolder == folder, self.client === client else { return }
             conversations = Self.mergeConversations(existing: conversations, incoming: page.conversations)
             saveConversations()
-            found.formUnion(page.conversations.map(\.conversationID))
+            // It may have been started again meanwhile, because of a gap in the list.
+            guard var current = folderScans[folder], current.startedAt == scan.startedAt else { continue }
+            current.found.formUnion(page.conversations.map(\.conversationID))
             guard page.hasCursor, !page.conversations.isEmpty else {
-                reachedEnd = true
-                break
+                finishFolder(folder, scan: current)
+                GMLog.info(.network, "Older conversations done total=\(conversations.count) seconds=\(Int(Date().timeIntervalSince(start)))")
+                return
             }
-            cursor = page.cursor
+            current.cursorID = page.cursor.lastItemID
+            current.cursorTimestamp = page.cursor.lastItemTimestamp
+            setFolderScan(folder, to: current)
         }
-        guard reachedEnd else { return }
+    }
+
+    private func finishFolder(_ folder: ConversationFolder, scan: GMFolderScan) {
         // Drop the ones that were archived or deleted on the phone, unless something just happened there.
         conversations.removeAll {
-            !found.contains($0.conversationID) && $0.conversationID != selectedConversationID
-                && before[$0.conversationID] == $0.lastMessageTimestamp
+            !scan.found.contains($0.conversationID) && $0.conversationID != selectedConversationID
+                && $0.lastMessageTimestamp <= scan.newestTimestamp
         }
         saveConversations()
+        setFolderScan(folder, to: nil)
         setFolderCompleted(folder, at: Date())
-        GMLog.info(.network, "Background conversation backfill done total=\(conversations.count)")
     }
 
     /// For changes that come in bursts.
@@ -270,6 +284,7 @@ extension GMAppModel {
         if ConversationFolder(conversation.status) == conversationFolder {
             conversations.removeAll { $0.conversationID == conversation.conversationID }
             conversations = Self.sorted(conversations + [conversation])
+            folderScans[conversationFolder]?.found.insert(conversation.conversationID)
         } else {
             // It was archived, deleted or marked as spam, or belongs to a folder that isn't showing.
             conversations.removeAll { $0.conversationID == conversation.conversationID }

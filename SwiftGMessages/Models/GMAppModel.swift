@@ -90,6 +90,8 @@ final class GMAppModel: ObservableObject {
     /// When all conversations in a folder were last fetched. A folder isn't in here if some of its
     /// conversations may be missing.
     var folderCompletedAt: [ConversationFolder: Date] = [:]
+    /// Folders that have been fetched in part.
+    var folderScans: [ConversationFolder: GMFolderScan] = [:]
 
     // MARK: Messages
 
@@ -282,6 +284,7 @@ final class GMAppModel: ObservableObject {
             if let date = UserDefaults.standard.object(forKey: GMPreferences.inboxCompletedAt) as? Date {
                 folderCompletedAt[.inbox] = date
             }
+            folderScans[.inbox] = GMFolderScan.load()
         }
         if !contacts.isEmpty {
             contactsRefreshedAt = UserDefaults.standard.object(forKey: GMPreferences.contactsRefreshedAt) as? Date
@@ -692,8 +695,10 @@ final class GMAppModel: ObservableObject {
         // The phone may not be the one that was paired before.
         await cache.clearAll()
         folderCompletedAt = [:]
+        folderScans = [:]
         contactsRefreshedAt = nil
         UserDefaults.standard.removeObject(forKey: GMPreferences.inboxCompletedAt)
+        UserDefaults.standard.removeObject(forKey: GMPreferences.inboxScan)
         UserDefaults.standard.removeObject(forKey: GMPreferences.contactsRefreshedAt)
         do {
             try await pairedClient.saveAuthData(to: store)
@@ -792,6 +797,7 @@ final class GMAppModel: ObservableObject {
         loadMoreConversationsTask?.cancel()
         loadMoreConversationsTask = nil
         folderCompletedAt = [:]
+        folderScans = [:]
         isLoadingConversations = false
         messagesLoad?.task.cancel()
         messagesLoad = nil
@@ -835,6 +841,7 @@ final class GMAppModel: ObservableObject {
         UserDefaults.standard.removeObject(forKey: Self.lastSelectedConversationKey)
         UserDefaults.standard.removeObject(forKey: GMPreferences.notificationWatermark)
         UserDefaults.standard.removeObject(forKey: GMPreferences.inboxCompletedAt)
+        UserDefaults.standard.removeObject(forKey: GMPreferences.inboxScan)
         UserDefaults.standard.removeObject(forKey: GMPreferences.contactsRefreshedAt)
         GMNotifications.removeAllDelivered()
 

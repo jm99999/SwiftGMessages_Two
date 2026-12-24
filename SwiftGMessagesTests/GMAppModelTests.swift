@@ -20,7 +20,7 @@ extension GMBackendComplianceTests {
             let client = MockClient(isLoggedIn: true)
             for key in [
                 GMAppModel.lastSelectedConversationKey, GMPreferences.notificationWatermark,
-                GMPreferences.inboxCompletedAt, GMPreferences.contactsRefreshedAt,
+                GMPreferences.inboxCompletedAt, GMPreferences.contactsRefreshedAt, GMPreferences.inboxScan,
                 GMPreferences.backgroundSyncHistory, GMPreferences.backgroundRefreshEnabled,
                 GMPreferences.notificationsWhenActive, GMPreferences.sendReadReceipts,
                 GMPreferences.pushConfigurationJSON,
@@ -711,6 +711,38 @@ extension GMBackendComplianceTests {
         #expect(setup.model.conversations.count == 40)
         let oldNewest = makeConversation("x", at: 1000).lastMessageTimestamp
         #expect(setup.model.conversations.allSatisfy { $0.lastMessageTimestamp > oldNewest })
+    }
+
+    @Test
+    func fetchingOlderConversationsGoesOnWhereItStopped() async throws {
+        let setup = try Setup()
+        var asked: [Int] = []
+        servePages(setup.client, count: 80) { asked.append($0) }
+        let serve = setup.client.onList
+        // The connection closes during the third page, as it does when the user leaves the app.
+        setup.client.onList = { folder, cursor in
+            if cursor?.lastItemID == "50" { throw URLError(.networkConnectionLost) }
+            return try await serve(folder, cursor)
+        }
+        // This one isn't on the phone any more.
+        setup.model.conversations = [makeConversation("gone", at: 10)]
+        await setup.model.start()
+        await waitUntil { setup.model.folderScans[.inbox]?.found.count == 50 }
+        await waitUntil { setup.model.loadMoreConversationsTask == nil }
+        #expect(setup.model.folderCompletedAt[.inbox] == nil)
+        // It's also there after the app has been closed.
+        #expect(GMFolderScan.load() == setup.model.folderScans[.inbox])
+
+        asked = []
+        setup.client.onList = serve
+        await setup.model.refreshConversations()
+        // One that comes back meanwhile, for example from the archive, stays.
+        setup.model.handleConversationUpdate(makeConversation("back", at: 20))
+        await waitUntil { setup.model.folderCompletedAt[.inbox] != nil }
+        #expect(asked == [0, 50, 75])
+        #expect(setup.model.conversations.count == 81)
+        #expect(setup.model.conversations.contains { $0.conversationID == "back" })
+        #expect(GMFolderScan.load() == nil)
     }
 
     // MARK: - Choosing a phone

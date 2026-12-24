@@ -32,6 +32,8 @@ nonisolated enum GMPreferences {
     // Saved lists
     /// When the whole inbox was last fetched. Not set if some of it may be missing.
     static let inboxCompletedAt = "gm_inbox_completed_at"
+    /// How far fetching the whole inbox has got.
+    static let inboxScan = "gm_inbox_scan"
     static let contactsRefreshedAt = "gm_contacts_refreshed_at"
 
     // Web push
