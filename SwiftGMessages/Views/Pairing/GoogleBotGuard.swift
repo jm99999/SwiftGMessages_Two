@@ -102,6 +102,8 @@ nonisolated enum GoogleBotGuard {
         if let value = dict["sec_ch_ua"] as? String { headers["sec-ch-ua"] = value }
         if let value = dict["sec_ch_ua_mobile"] as? String { headers["sec-ch-ua-mobile"] = value }
         if let value = dict["sec_ch_ua_platform"] as? String { headers["sec-ch-ua-platform"] = value }
-        return GMBotGuardToken(snapshot: token, salt: Data(salt.utf8), headers: headers)
+        // isRetry=1: in the standard flow this token always follows a first no-token call that
+        // Google rejected with error 49 (matches mautrix's botGuardRetry behaviour).
+        return GMBotGuardToken(snapshot: token, salt: Data(salt.utf8), isRetry: 1, headers: headers)
     }
 }
