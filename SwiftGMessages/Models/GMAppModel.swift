@@ -477,9 +477,13 @@ final class GMAppModel: ObservableObject {
             }
         }
         scheduleMarkRead()
-        if UserDefaults.standard.bool(forKey: GMPreferences.notificationsEnabled) {
-            await GMNotifications.requestAuthorizationIfNeeded()
-        }
+        askToNotifyIfNeeded()
+    }
+
+    /// Doesn't wait, because the user may leave the system's question open for as long as they like.
+    private func askToNotifyIfNeeded() {
+        guard isAppActive, UserDefaults.standard.bool(forKey: GMPreferences.notificationsEnabled) else { return }
+        Task { await GMNotifications.requestAuthorizationIfNeeded() }
     }
 
     private func enterBackground() async {
@@ -669,9 +673,7 @@ final class GMAppModel: ObservableObject {
         pairingEmoji = nil
         screen = .ready
         await connect()
-        if isAppActive, UserDefaults.standard.bool(forKey: GMPreferences.notificationsEnabled) {
-            await GMNotifications.requestAuthorizationIfNeeded()
-        }
+        askToNotifyIfNeeded()
     }
 
     nonisolated static func googlePairingErrorMessage(for error: Error) -> String {
