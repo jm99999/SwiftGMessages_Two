@@ -1,14 +1,15 @@
-# SwiftGMessages
+# SwiftGMessages vTWO
 
-A native macOS and iOS client for Google Messages. Pair your Android phone and access your text conversations from your Mac or iPad with full RCS support.
+**Google Messages remote for iPad, iPhone and Mac, with sign-in fixed.**
 
-> **This fork fixes Google account pairing.** Google has retired QR-code pairing (in the US and
-> elsewhere) and now requires a Google-account sign-in plus a BotGuard attestation token on the
-> pairing request. Upstream SwiftGMessages only implemented the old QR flow and fails with
-> `error 49` ("The caller does not have permission"). This fork adds the full Google-account flow:
-> in-app Google sign-in, BotGuard attestation run in a WebView (with the one cross-site call made
-> natively so WebKit does not block it), and the `privateAPIConfirmation` field Google now requires
-> on the pairing finish message. Pairing works end to end on iPadOS/iOS 26.
+A native app for reading and sending your Android phone's texts (SMS, MMS and RCS) from another device.
+
+> **What's fixed:** Google has retired QR-code pairing in the US and elsewhere. Linking a device now
+> takes a Google sign-in and a security check that runs in the browser. The original SwiftGMessages
+> only had the QR flow, so it stops with `error 49` ("The caller does not have permission"). This
+> version adds the Google sign-in, and pairing works end to end on iPadOS/iOS 26.
+
+This is an unofficial project, not affiliated with or endorsed by Google.
 
 ## Features
 
@@ -50,20 +51,30 @@ Build and run the `SwiftGMessages` scheme targeting your platform of choice.
 
 > QR pairing is kept only as a legacy fallback and no longer works for most accounts.
 
-### How Google account pairing works here
+### How sign-in works
 
-The old QR flow is gone; Google now gates pairing behind a BotGuard attestation. This fork:
+You sign in the same way as in the Google Messages web app: on Google's own sign-in page, shown in a
+window in the app. The app doesn't change that page, and you type your password only there.
 
-1. Signs you in on Google's real page in a `WKWebView` and keeps the session cookies.
-2. On `messages.google.com`, runs Google's own BotGuard script to mint a genuine attestation token.
-   The one cross-site call (to `waa-pa.googleapis.com`) is made from native `URLSession`, because
-   WebKit blocks cross-site requests from the page; everything else stays in the page.
-3. Sends the token (with `isRetry=1`, after a first no-token call, matching the reference bridge) on
-   the Gaia sign-in request, then completes the UKEY2 emoji handshake — including the
-   `privateAPIConfirmation` field Google requires on the finish message.
+In a browser, the web app then finishes linking the phone by itself. An iOS app can't leave all of that
+to an embedded web window, so it does a few of the steps itself:
 
-The attestation token is only needed at pairing. Afterwards the saved session is reused, so the
-WebView step does not run again in normal use.
+1. **Keeps the session.** After you sign in, the app saves the Google session cookies on the device, as
+   a browser would, so you stay signed in.
+2. **Runs Google's security check.** Google's own script (BotGuard) runs on `messages.google.com` in the
+   same window. One of its requests goes to another Google address (`waa-pa.googleapis.com`), which
+   iOS's web view blocks, so the app sends that one directly.
+3. **Uses one browser identity.** The security check and the pairing request have to come from the same
+   kind of browser. The app uses Chrome on Android for both, and for its connection afterwards.
+4. **Confirms with your phone.** The app sends the result with the pairing request, then you match the
+   emoji on your phone.
+
+For developers: the first pairing request goes without a token and the second has it, with `isRetry=1`,
+like the reference bridge. The UKEY2 finish message includes the `privateAPIConfirmation` field that
+Google now requires.
+
+The security check is only needed for pairing. After that the app reuses the saved session and is fully
+native, without a web view.
 
 The Google Messages protocol client lives in `Vendor/swift-gmessages/` (a vendored, patched copy of
 [swift-gmessages](https://github.com/mweinbach/swift-gmessages); see `Vendor/README.md` for the
@@ -88,8 +99,10 @@ shortened IDs, but no message text, names or phone numbers.
 
 ### Good to know
 
-This is an unofficial client. It uses the protocol of Google Messages for web, and presents itself to
-Google as Chrome on Android. Google doesn't support that and could block it or restrict an account.
+The app talks to your phone through the same service as the Google Messages web app. Google doesn't
+offer that service to other apps, so a change on their side can break this one until it's updated, and
+they could limit its access or an account's. You can unlink the app at any time, in its Settings or
+under **Device pairing** on your phone.
 
 ## Architecture
 
