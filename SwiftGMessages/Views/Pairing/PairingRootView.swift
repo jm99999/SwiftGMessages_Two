@@ -149,8 +149,8 @@ struct PairingRootView: View {
             }
         }
         .sheet(isPresented: $isShowingGoogleSignIn) {
-            GoogleSignInView { cookies in
-                model.startGooglePairing(cookies: cookies)
+            GoogleSignInView { credentials in
+                model.startGooglePairing(credentials: credentials)
             }
         }
     }

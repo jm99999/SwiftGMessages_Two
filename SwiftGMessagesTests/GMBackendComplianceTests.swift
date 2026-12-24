@@ -78,13 +78,17 @@ struct GMBackendComplianceTests {
         let client = MockClient(isLoggedIn: false)
         let model = GMAppModel(store: store, clientFactory: MockClientFactory(loadedClient: client))
 
-        model.startGooglePairing(cookies: ["SID": "x"])
+        model.startGooglePairing(credentials: GooglePairingCredentials(
+            cookies: ["SID": "x"],
+            botGuard: GMBotGuardToken(snapshot: "snap", salt: Data("salt".utf8))
+        ))
         for _ in 0..<100 where model.pairingEmoji == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
         #expect(model.pairingEmoji == "🦊")
         #expect(model.screen == .pairing)
         #expect(client.googlePairingCookies == ["SID": "x"])
+        #expect(client.googlePairingBotGuard?.snapshot == "snap")
 
         await model.cancelPairing()
         #expect(model.pairingEmoji == nil)
@@ -101,7 +105,7 @@ struct GMBackendComplianceTests {
         client.googlePairingError = PairingError.incorrectEmoji
         let model = GMAppModel(store: store, clientFactory: MockClientFactory(loadedClient: client))
 
-        model.startGooglePairing(cookies: ["SID": "x"])
+        model.startGooglePairing(credentials: GooglePairingCredentials(cookies: ["SID": "x"], botGuard: nil))
         for _ in 0..<100 where model.errorMessage == nil {
             try await Task.sleep(nanoseconds: 10_000_000)
         }
@@ -367,8 +371,10 @@ nonisolated final class MockClient: GMClientProtocol, @unchecked Sendable {
     private(set) var googlePairingCancelled = false
     var googlePairingError: Error?
 
-    func startGooglePairing(cookies: [String: String]) async throws -> String {
+    private(set) var googlePairingBotGuard: GMBotGuardToken?
+    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String {
         googlePairingCookies = cookies
+        googlePairingBotGuard = botGuard
         return "🦊"
     }
 

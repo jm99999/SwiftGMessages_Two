@@ -69,6 +69,29 @@ final class LibGMTests: XCTestCase {
         XCTAssertTrue(error(#"[7,"denied"]"#).isPermissionDenied)
     }
 
+    func testBotGuardTokenEncodesIntoSignInRequest() throws {
+        var token = Authentication_BotGuardToken()
+        token.snapshot = "snapshot-value"
+        token.salt = Data("SALT".utf8)
+        token.unknownInt3 = 1
+        token.isRetry = 1
+        var inner = Authentication_SignInGaiaRequest.Inner()
+        inner.botGuardToken = token
+        var request = Authentication_SignInGaiaRequest()
+        request.inner = inner
+
+        // Round-trips through binary and pblite with the token at field 39.
+        let binary = try request.serializedBytes()
+        let fromBinary = try Authentication_SignInGaiaRequest(serializedBytes: binary)
+        XCTAssertEqual(fromBinary.inner.botGuardToken.snapshot, "snapshot-value")
+        XCTAssertEqual(fromBinary.inner.botGuardToken.salt, Data("SALT".utf8))
+        XCTAssertEqual(fromBinary.inner.botGuardToken.isRetry, 1)
+
+        let pblite = try PBLite.marshal(request)
+        let fromPBLite = try PBLite.unmarshal(pblite, as: Authentication_SignInGaiaRequest.self)
+        XCTAssertEqual(fromPBLite.inner.botGuardToken.snapshot, "snapshot-value")
+    }
+
     func testPairingRequestsHaveTheirOwnTimeouts() {
         let configuration = GMClientConfiguration.default
         XCTAssertEqual(SessionHandler.hardTimeout(for: .createGaiaPairingClientInit, configuration: configuration), 20)

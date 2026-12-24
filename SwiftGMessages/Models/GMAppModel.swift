@@ -22,7 +22,7 @@ nonisolated protocol GMClientProtocol: AnyObject, Sendable {
 
     func startLogin() async throws -> String
     /// Starts Google account pairing and returns the emoji to tap on the phone.
-    func startGooglePairing(cookies: [String: String]) async throws -> String
+    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String
     /// Waits for the emoji to be tapped on the phone.
     func finishGooglePairing() async throws
     func cancelGooglePairing() async
@@ -105,11 +105,11 @@ actor GMLiveClient: GMClientProtocol {
         try await client.startLogin()
     }
 
-    func startGooglePairing(cookies: [String: String]) async throws -> String {
+    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String {
         await client.authData.setCookies(cookies)
         _ = try await GMPairingStepError.run(.config) { try await client.fetchConfig() }
         let (emoji, session) = try await GMPairingStepError.run(.start) {
-            try await client.startGaiaPairing()
+            try await client.startGaiaPairing(botGuard: botGuard)
         }
         googlePairingSession = session
         return emoji
@@ -538,10 +538,14 @@ final class GMAppModel: ObservableObject {
     }
 
     /// Pairs using cookies from a signed-in Google account, then waits for the phone's emoji prompt.
-    func startGooglePairing(cookies: [String: String]) {
+    func startGooglePairing(credentials: GooglePairingCredentials) {
         googlePairingTask?.cancel()
         googlePairingTask = Task { [weak self] in
-            await self?.runGooglePairing(cookies: cookies)
+            await self?.runGooglePairing(
+                cookies: credentials.cookies,
+                botGuard: credentials.botGuard,
+                attestationNote: credentials.attestationNote
+            )
         }
     }
 
@@ -555,7 +559,11 @@ final class GMAppModel: ObservableObject {
         GMLog.info(.app, "Pairing cancelled")
     }
 
-    private func runGooglePairing(cookies: [String: String]) async {
+    private func runGooglePairing(
+        cookies: [String: String],
+        botGuard: GMBotGuardToken?,
+        attestationNote: String? = nil
+    ) async {
         errorMessage = nil
         pairingReport = nil
         typingIndicatorText = nil
@@ -574,7 +582,7 @@ final class GMAppModel: ObservableObject {
         client = newClient
 
         do {
-            let emoji = try await newClient.startGooglePairing(cookies: cookies)
+            let emoji = try await newClient.startGooglePairing(cookies: cookies, botGuard: botGuard)
             guard !Task.isCancelled else {
                 await newClient.cancelGooglePairing()
                 await newClient.disconnect()
@@ -595,7 +603,9 @@ final class GMAppModel: ObservableObject {
             pairingEmoji = nil
             pairingStatusText = ""
             screen = .needsPairing
-            pairingReport = GMPairingReport.make(for: error, cookies: cookies)
+            pairingReport = GMPairingReport.make(
+                for: error, cookies: cookies, hadBotGuard: botGuard != nil, attestationNote: attestationNote
+            )
             errorMessage = Self.googlePairingErrorMessage(for: error)
             GMLog.error(.app, "Google account pairing failed: \(error.localizedDescription)")
         }

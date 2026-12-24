@@ -81,7 +81,8 @@ public actor GMHTTPClient {
         encoding: Encoding,
         request: Request,
         response: Response.Type,
-        accept: String = "*/*"
+        accept: String = "*/*",
+        extraHeaders: [String: String] = [:]
     ) async throws -> Response {
         let body = try encode(request, encoding: encoding)
         let (data, http) = try await send(
@@ -90,7 +91,8 @@ public actor GMHTTPClient {
             contentType: encoding.contentType,
             accept: accept,
             body: body,
-            timeout: 60
+            timeout: 60,
+            extraHeaders: extraHeaders
         )
         return try decodeResponse(data, contentType: http.value(forHTTPHeaderField: "Content-Type"), as: response)
     }
@@ -190,14 +192,16 @@ public actor GMHTTPClient {
         contentType: String,
         accept: String,
         body: Data,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        extraHeaders: [String: String] = [:]
     ) async throws -> (Data, HTTPURLResponse) {
         var req = await makeRequest(
             url: URL(string: url)!,
             method: method,
             contentType: contentType,
             accept: accept,
-            body: body
+            body: body,
+            extraHeaders: extraHeaders
         )
         req.timeoutInterval = timeout
 
@@ -241,7 +245,8 @@ public actor GMHTTPClient {
         method: String,
         contentType: String,
         accept: String,
-        body: Data
+        body: Data,
+        extraHeaders: [String: String] = [:]
     ) async -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -267,6 +272,11 @@ public actor GMHTTPClient {
 
         // Cookies + SAPISIDHASH (if available).
         await self.addCookiesAndAuth(to: &req)
+
+        // Per-request overrides (e.g. the browser's real User-Agent for the BotGuard token).
+        for (name, value) in extraHeaders {
+            req.setValue(value, forHTTPHeaderField: name)
+        }
 
         return req
     }

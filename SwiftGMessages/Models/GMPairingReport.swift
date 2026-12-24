@@ -30,7 +30,13 @@ nonisolated struct GMPairingStepError: LocalizedError {
 
 /// Builds a report that's safe to share: cookie names but never their values, and no email addresses.
 nonisolated enum GMPairingReport {
-    static func make(for error: Error, cookies: [String: String], date: Date = Date()) -> String {
+    static func make(
+        for error: Error,
+        cookies: [String: String],
+        hadBotGuard: Bool = false,
+        attestationNote: String? = nil,
+        date: Date = Date()
+    ) -> String {
         let stepError = error as? GMPairingStepError
         let cause = stepError?.underlying ?? error
         var lines = [
@@ -56,6 +62,8 @@ nonisolated enum GMPairingReport {
         }
 
         lines.append("Sign-in cookies present: \(cookies.keys.sorted().joined(separator: ", "))")
+        lines.append("BotGuard token: \(hadBotGuard ? "present" : "absent")")
+        if let attestationNote { lines.append("BotGuard note: \(attestationNote)") }
         let version = GMConstants.makeConfigVersion()
         lines.append("Protocol version: \(version.year)-\(version.month)-\(version.day)")
         return redact(lines.joined(separator: "\n"), secrets: Array(cookies.values))

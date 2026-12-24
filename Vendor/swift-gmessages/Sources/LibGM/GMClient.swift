@@ -487,7 +487,8 @@ public actor GMClient {
     /// - Parameter deviceSelectionIndex: Optional override for selecting among multiple primary devices.
     /// - Returns: Tuple of (emoji to display, pairing session for finishGaiaPairing)
     public func startGaiaPairing(
-        deviceSelectionIndex: Int? = nil
+        deviceSelectionIndex: Int? = nil,
+        botGuard: GMBotGuardToken? = nil
     ) async throws -> (emoji: String, session: PairingSession) {
         // Verify we have cookies
         guard await authData.hasCookies else {
@@ -495,7 +496,7 @@ public actor GMClient {
         }
 
         // Sign in to Gaia and get token
-        let sigResp = try await signInGaiaGetToken()
+        let sigResp = try await signInGaiaGetToken(botGuard: botGuard)
         let selectionIndex = deviceSelectionIndex ?? gaiaHackyDeviceSwitcher
 
         // Find primary device
@@ -629,7 +630,9 @@ public actor GMClient {
     // MARK: - Gaia Pairing Helpers
 
     /// Sign in to Gaia and get authentication token
-    private func signInGaiaGetToken() async throws -> Authentication_SignInGaiaResponse {
+    private func signInGaiaGetToken(
+        botGuard: GMBotGuardToken? = nil
+    ) async throws -> Authentication_SignInGaiaResponse {
         let sessionID = await authData.sessionID
         var request = Authentication_SignInGaiaRequest()
 
@@ -652,6 +655,16 @@ public actor GMClient {
         someData.someData = keyData
         inner.someData = someData
 
+        // The BotGuard attestation token, minted by Google's own script in a WebView.
+        if let botGuard {
+            var token = Authentication_BotGuardToken()
+            token.snapshot = botGuard.snapshot
+            token.salt = botGuard.salt
+            token.unknownInt3 = 1
+            token.isRetry = botGuard.isRetry
+            inner.botGuardToken = token
+        }
+
         request.inner = inner
         request.network = GMConstants.googleNetwork
 
@@ -659,7 +672,8 @@ public actor GMClient {
             url: GMConstants.signInGaiaURL,
             encoding: .pblite,
             request: request,
-            response: Authentication_SignInGaiaResponse.self
+            response: Authentication_SignInGaiaResponse.self,
+            extraHeaders: botGuard?.headers ?? [:]
         )
 
         // Update token

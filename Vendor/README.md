@@ -5,6 +5,9 @@
 
 Local changes:
 
+- Google account pairing can send a BotGuard attestation token (field 39 on SignInGaiaRequest.Inner,
+  plus the BotGuardToken message), minted by Google's own script, with matching browser headers.
+
 - Google account pairing finds phones in both device lists, accepts short key coordinates and
   reports more pairing errors, following mautrix/gmessages.
 - Pairing requests have their own timeouts.

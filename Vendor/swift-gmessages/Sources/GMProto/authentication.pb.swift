@@ -385,6 +385,13 @@ public nonisolated struct Authentication_SignInGaiaRequest: Sendable {
     /// Clears the value of `someData`. Subsequent reads from it will return its default value.
     public mutating func clearSomeData() {self._someData = nil}
 
+    public var botGuardToken: Authentication_BotGuardToken {
+      get {_botGuardToken ?? Authentication_BotGuardToken()}
+      set {_botGuardToken = newValue}
+    }
+    public var hasBotGuardToken: Bool {self._botGuardToken != nil}
+    public mutating func clearBotGuardToken() {self._botGuardToken = nil}
+
     public var unknownFields = SwiftProtobuf.UnknownStorage()
 
     public nonisolated struct DeviceID: Sendable {
@@ -420,12 +427,23 @@ public nonisolated struct Authentication_SignInGaiaRequest: Sendable {
 
     fileprivate var _deviceID: Authentication_SignInGaiaRequest.Inner.DeviceID? = nil
     fileprivate var _someData: Authentication_SignInGaiaRequest.Inner.DataMessage? = nil
+    fileprivate var _botGuardToken: Authentication_BotGuardToken? = nil
   }
 
   public init() {}
 
   fileprivate var _authMessage: Authentication_AuthMessage? = nil
   fileprivate var _inner: Authentication_SignInGaiaRequest.Inner? = nil
+}
+
+public nonisolated struct Authentication_BotGuardToken: Sendable {
+  public var snapshot: String = String()
+  public var salt: Data = Data()
+  /// 1
+  public var unknownInt3: Int32 = 0
+  public var isRetry: Int32 = 0
+  public var unknownFields = SwiftProtobuf.UnknownStorage()
+  public init() {}
 }
 
 public nonisolated struct Authentication_SignInGaiaResponse: Sendable {
@@ -1537,7 +1555,7 @@ nonisolated extension Authentication_SignInGaiaRequest: SwiftProtobuf.Message, S
 
 nonisolated extension Authentication_SignInGaiaRequest.Inner: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
   public static let protoMessageName: String = Authentication_SignInGaiaRequest.protoMessageName + ".Inner"
-  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}deviceID\0\u{2}#someData\0")
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}deviceID\0\u{2}#someData\0\u{2}\u{3}botGuardToken\0")
 
   public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
     while let fieldNumber = try decoder.nextFieldNumber() {
@@ -1547,6 +1565,7 @@ nonisolated extension Authentication_SignInGaiaRequest.Inner: SwiftProtobuf.Mess
       switch fieldNumber {
       case 1: try { try decoder.decodeSingularMessageField(value: &self._deviceID) }()
       case 36: try { try decoder.decodeSingularMessageField(value: &self._someData) }()
+      case 39: try { try decoder.decodeSingularMessageField(value: &self._botGuardToken) }()
       default: break
       }
     }
@@ -1563,12 +1582,58 @@ nonisolated extension Authentication_SignInGaiaRequest.Inner: SwiftProtobuf.Mess
     try { if let v = self._someData {
       try visitor.visitSingularMessageField(value: v, fieldNumber: 36)
     } }()
+    try { if let v = self._botGuardToken {
+      try visitor.visitSingularMessageField(value: v, fieldNumber: 39)
+    } }()
     try unknownFields.traverse(visitor: &visitor)
   }
 
   public static func ==(lhs: Authentication_SignInGaiaRequest.Inner, rhs: Authentication_SignInGaiaRequest.Inner) -> Bool {
     if lhs._deviceID != rhs._deviceID {return false}
     if lhs._someData != rhs._someData {return false}
+    if lhs._botGuardToken != rhs._botGuardToken {return false}
+    if lhs.unknownFields != rhs.unknownFields {return false}
+    return true
+  }
+}
+
+nonisolated extension Authentication_BotGuardToken: SwiftProtobuf.Message, SwiftProtobuf._MessageImplementationBase, SwiftProtobuf._ProtoNameProviding {
+  public static let protoMessageName: String = _protobuf_package + ".BotGuardToken"
+  public static let _protobuf_nameMap = SwiftProtobuf._NameMap(bytecode: "\0\u{1}snapshot\0\u{1}salt\0\u{1}unknownInt3\0\u{1}isRetry\0")
+
+  public mutating func decodeMessage<D: SwiftProtobuf.Decoder>(decoder: inout D) throws {
+    while let fieldNumber = try decoder.nextFieldNumber() {
+      switch fieldNumber {
+      case 1: try { try decoder.decodeSingularStringField(value: &self.snapshot) }()
+      case 2: try { try decoder.decodeSingularBytesField(value: &self.salt) }()
+      case 3: try { try decoder.decodeSingularInt32Field(value: &self.unknownInt3) }()
+      case 4: try { try decoder.decodeSingularInt32Field(value: &self.isRetry) }()
+      default: break
+      }
+    }
+  }
+
+  public func traverse<V: SwiftProtobuf.Visitor>(visitor: inout V) throws {
+    if !self.snapshot.isEmpty {
+      try visitor.visitSingularStringField(value: self.snapshot, fieldNumber: 1)
+    }
+    if !self.salt.isEmpty {
+      try visitor.visitSingularBytesField(value: self.salt, fieldNumber: 2)
+    }
+    if self.unknownInt3 != 0 {
+      try visitor.visitSingularInt32Field(value: self.unknownInt3, fieldNumber: 3)
+    }
+    if self.isRetry != 0 {
+      try visitor.visitSingularInt32Field(value: self.isRetry, fieldNumber: 4)
+    }
+    try unknownFields.traverse(visitor: &visitor)
+  }
+
+  public static func ==(lhs: Authentication_BotGuardToken, rhs: Authentication_BotGuardToken) -> Bool {
+    if lhs.snapshot != rhs.snapshot {return false}
+    if lhs.salt != rhs.salt {return false}
+    if lhs.unknownInt3 != rhs.unknownInt3 {return false}
+    if lhs.isRetry != rhs.isRetry {return false}
     if lhs.unknownFields != rhs.unknownFields {return false}
     return true
   }

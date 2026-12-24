@@ -1,5 +1,6 @@
 import SwiftUI
 import WebKit
+import LibGM
 
 /// The Google session cookies that Google Messages for web needs. Nothing else is read.
 nonisolated enum GoogleSessionCookies {
@@ -22,13 +23,23 @@ nonisolated enum GoogleSessionCookies {
     }
 }
 
-/// Shows Google's own sign-in page. The password is only ever typed into that page.
+/// The result of the sign-in flow: session cookies, plus the BotGuard token if attestation ran.
+struct GooglePairingCredentials {
+    var cookies: [String: String]
+    var botGuard: GMBotGuardToken?
+    /// Why attestation produced no token, if it failed; for the error report.
+    var attestationNote: String?
+}
+
+/// Shows Google's own sign-in page, then runs Google's BotGuard attestation in the same session.
+/// The password is only ever typed into Google's page.
 struct GoogleSignInView: View {
-    let onSignedIn: ([String: String]) -> Void
+    let onSignedIn: (GooglePairingCredentials) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var host = "accounts.google.com"
     @State private var isLoading = true
+    @State private var statusText = ""
     @State private var loadError: String?
 
     var body: some View {
@@ -36,9 +47,10 @@ struct GoogleSignInView: View {
             GoogleSignInWebView(
                 host: $host,
                 isLoading: $isLoading,
+                statusText: $statusText,
                 loadError: $loadError
-            ) { cookies in
-                onSignedIn(cookies)
+            ) { credentials in
+                onSignedIn(credentials)
                 dismiss()
             }
             .overlay {
@@ -49,8 +61,15 @@ struct GoogleSignInView: View {
                         description: Text(loadError)
                     )
                     .background(.background)
-                } else if isLoading {
-                    ProgressView()
+                } else if isLoading || !statusText.isEmpty {
+                    VStack(spacing: 10) {
+                        ProgressView()
+                        if !statusText.isEmpty {
+                            Text(statusText).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -80,12 +99,15 @@ struct GoogleSignInView: View {
 private struct GoogleSignInWebView {
     @Binding var host: String
     @Binding var isLoading: Bool
+    @Binding var statusText: String
     @Binding var loadError: String?
-    let onSignedIn: ([String: String]) -> Void
+    let onSignedIn: (GooglePairingCredentials) -> Void
 
     private static let signInURL = URL(
         string: "https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config"
     )!
+    // A messages.google.com page so Google's BotGuard script runs on the right origin.
+    static let attestationURL = URL(string: "https://messages.google.com/web/authentication")!
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -96,6 +118,7 @@ private struct GoogleSignInWebView {
         let webView = WKWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = coordinator
         webView.uiDelegate = coordinator
+        coordinator.webView = webView
         webView.load(URLRequest(url: Self.signInURL))
         return webView
     }
@@ -103,33 +126,86 @@ private struct GoogleSignInWebView {
     @MainActor
     final class Coordinator: NSObject, WKNavigationDelegate, WKUIDelegate {
         private let parent: GoogleSignInWebView
-        private var finished = false
+        weak var webView: WKWebView?
+
+        private enum Phase { case signIn, attesting, done }
+        private var phase: Phase = .signIn
+        private var cookies: [String: String] = [:]
+        private var attestationRan = false
+        private var watchdog: Task<Void, Never>?
 
         init(parent: GoogleSignInWebView) { self.parent = parent }
 
         private func checkCookies(in webView: WKWebView) {
+            guard phase == .signIn else { return }
             Task {
                 let all = await webView.configuration.websiteDataStore.httpCookieStore.allCookies()
-                guard !finished, let cookies = GoogleSessionCookies.extract(from: all) else { return }
-                finished = true
-                webView.stopLoading()
-                parent.onSignedIn(cookies)
+                guard phase == .signIn, let cookies = GoogleSessionCookies.extract(from: all) else { return }
+                self.cookies = cookies
+                beginAttestation(in: webView)
             }
         }
 
+        private func beginAttestation(in webView: WKWebView) {
+            phase = .attesting
+            parent.statusText = "Completing Google's security check..."
+            // Don't let a stuck page block pairing forever; proceed without a token if it hangs.
+            watchdog = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 35_000_000_000)
+                guard !Task.isCancelled else { return }
+                self?.finish(botGuard: nil)
+            }
+            // Load a messages.google.com page so Google's own BotGuard script can run there.
+            webView.stopLoading()
+            webView.load(URLRequest(url: GoogleSignInWebView.attestationURL))
+        }
+
+        private func runAttestation(in webView: WKWebView) {
+            guard !attestationRan else { return }
+            attestationRan = true
+            Task {
+                var botGuard: GMBotGuardToken?
+                var note: String?
+                do {
+                    let result = try await webView.callAsyncJavaScript(
+                        GoogleBotGuard.callableScript,
+                        arguments: [:],
+                        contentWorld: .page
+                    )
+                    botGuard = try GoogleBotGuard.parse(result)
+                    GMLog.info(.app, "BotGuard token obtained")
+                } catch {
+                    // Pairing can still be attempted without it; it will fail with a clear report.
+                    note = error.localizedDescription
+                    GMLog.warn(.app, "BotGuard attestation failed: \(error.localizedDescription)")
+                }
+                finish(botGuard: botGuard, note: note)
+            }
+        }
+
+        private func finish(botGuard: GMBotGuardToken?, note: String? = nil) {
+            guard phase != .done else { return }
+            phase = .done
+            watchdog?.cancel()
+            parent.statusText = ""
+            webView?.stopLoading()
+            parent.onSignedIn(GooglePairingCredentials(
+                cookies: cookies, botGuard: botGuard, attestationNote: note
+            ))
+        }
+
         private func report(_ error: Error, in webView: WKWebView) {
-            parent.isLoading = false
-            // The last page may not be displayable even though sign-in worked.
-            checkCookies(in: webView)
             let nsError = error as NSError
             let isCancelled = nsError.domain == NSURLErrorDomain && nsError.code == NSURLErrorCancelled
-            guard nsError.domain == NSURLErrorDomain, !isCancelled, !finished else { return }
+            if phase == .signIn { parent.isLoading = false; checkCookies(in: webView) }
+            guard nsError.domain == NSURLErrorDomain, !isCancelled, phase != .done else { return }
+            // During attestation a page error shouldn't block pairing; just proceed without a token.
+            if phase == .attesting { finish(botGuard: nil); return }
             parent.loadError = error.localizedDescription
         }
 
         func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-            parent.isLoading = true
-            parent.loadError = nil
+            if phase == .signIn { parent.isLoading = true; parent.loadError = nil }
         }
 
         func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
@@ -138,8 +214,12 @@ private struct GoogleSignInWebView {
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-            parent.isLoading = false
-            checkCookies(in: webView)
+            if phase == .signIn {
+                parent.isLoading = false
+                checkCookies(in: webView)
+            } else if phase == .attesting, webView.url?.host() == "messages.google.com" {
+                runAttestation(in: webView)
+            }
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
