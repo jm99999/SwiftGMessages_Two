@@ -29,6 +29,11 @@ nonisolated enum GMPreferences {
     /// Messages up to this time have been seen or notified about.
     static let notificationWatermark = "gm_notification_watermark"
 
+    // Saved lists
+    /// When the whole inbox was last fetched. Not set if some of it may be missing.
+    static let inboxCompletedAt = "gm_inbox_completed_at"
+    static let contactsRefreshedAt = "gm_contacts_refreshed_at"
+
     // Web push
     static let pushConfigurationJSON = "gm_pref_push_configuration_json"
     static let pushRegistrationStatus = "gm_pref_push_registration_status"

@@ -63,6 +63,9 @@ final class GMAppModel: ObservableObject {
 
     @Published var pairingQRCodeURL: String?
     @Published private(set) var pairingEmoji: String?
+    /// The phones to choose from while pairing, if the Google account has more than one.
+    @Published private(set) var pairingPhones: [GMPairablePhone] = []
+    private var pairingPhoneChoice: CheckedContinuation<String, any Error>?
     /// Details of the last failed Google pairing attempt, safe to share.
     @Published private(set) var pairingReport: String?
     @Published var pairingStatusText: String = ""
@@ -84,8 +87,9 @@ final class GMAppModel: ObservableObject {
     var needsAnotherConversationsRefresh = false
     var delayedConversationsRefreshTask: Task<Void, Never>?
     var loadMoreConversationsTask: Task<Void, Never>?
-    /// Folders whose older conversations have been fetched since launch.
-    var completeFolders: Set<ConversationFolder> = []
+    /// When all conversations in a folder were last fetched. A folder isn't in here if some of its
+    /// conversations may be missing.
+    var folderCompletedAt: [ConversationFolder: Date] = [:]
 
     // MARK: Messages
 
@@ -275,6 +279,12 @@ final class GMAppModel: ObservableObject {
         drafts = await cache.loadDrafts().merging(drafts) { _, new in new }
         if let saved = await cache.loadConversations() {
             conversations = Self.mergeConversations(existing: saved, incoming: conversations)
+            if let date = UserDefaults.standard.object(forKey: GMPreferences.inboxCompletedAt) as? Date {
+                folderCompletedAt[.inbox] = date
+            }
+        }
+        if !contacts.isEmpty {
+            contactsRefreshedAt = UserDefaults.standard.object(forKey: GMPreferences.contactsRefreshedAt) as? Date
         }
         GMLog.info(.cache, "Loaded cache conversations=\(conversations.count) contacts=\(contacts.count) sims=\(sims.count)")
     }
@@ -380,7 +390,7 @@ final class GMAppModel: ObservableObject {
         async let list: Void = refreshConversations()
         async let thread: Void = refreshOpenConversation()
         _ = await (list, thread)
-        if contactsRefreshedAt.map({ $0.timeIntervalSinceNow < -3600 }) ?? true {
+        if contactsRefreshedAt.map({ abs($0.timeIntervalSinceNow) > 6 * 3600 }) ?? true {
             // Nobody is waiting for these.
             Task { await self.refreshContacts() }
         }
@@ -614,7 +624,10 @@ final class GMAppModel: ObservableObject {
         client = newClient
 
         do {
-            let emoji = try await newClient.startGooglePairing(cookies: cookies, botGuard: botGuard)
+            let emoji = try await newClient.startGooglePairing(cookies: cookies, botGuard: botGuard) { [weak self] phones in
+                guard let self else { throw CancellationError() }
+                return try await self.askForPairingPhone(phones)
+            }
             guard !Task.isCancelled else {
                 await newClient.cancelGooglePairing()
                 await newClient.disconnect()
@@ -643,7 +656,25 @@ final class GMAppModel: ObservableObject {
         }
     }
 
+    private func askForPairingPhone(_ phones: [GMPairablePhone]) async throws -> String {
+        try Task.checkCancellation()
+        GMLog.info(.app, "Choosing between \(phones.count) phones")
+        defer { pairingPhones = [] }
+        pairingPhones = phones
+        pairingStatusText = ""
+        let chosenID = try await withCheckedThrowingContinuation { pairingPhoneChoice = $0 }
+        pairingStatusText = "Contacting your phone..."
+        return chosenID
+    }
+
+    func choosePairingPhone(_ id: String) {
+        pairingPhoneChoice?.resume(returning: id)
+        pairingPhoneChoice = nil
+    }
+
     private func stopPairingAttempt() async {
+        pairingPhoneChoice?.resume(throwing: CancellationError())
+        pairingPhoneChoice = nil
         stopConnecting()
         readEvents()
         pairingQRCodeURL = nil
@@ -660,6 +691,10 @@ final class GMAppModel: ObservableObject {
         pairingStatusText = "Paired. Saving..."
         // The phone may not be the one that was paired before.
         await cache.clearAll()
+        folderCompletedAt = [:]
+        contactsRefreshedAt = nil
+        UserDefaults.standard.removeObject(forKey: GMPreferences.inboxCompletedAt)
+        UserDefaults.standard.removeObject(forKey: GMPreferences.contactsRefreshedAt)
         do {
             try await pairedClient.saveAuthData(to: store)
         } catch {
@@ -756,7 +791,7 @@ final class GMAppModel: ObservableObject {
         delayedConversationsRefreshTask?.cancel()
         loadMoreConversationsTask?.cancel()
         loadMoreConversationsTask = nil
-        completeFolders = []
+        folderCompletedAt = [:]
         isLoadingConversations = false
         messagesLoad?.task.cancel()
         messagesLoad = nil
@@ -799,6 +834,8 @@ final class GMAppModel: ObservableObject {
         setPushRegistrationStatus("")
         UserDefaults.standard.removeObject(forKey: Self.lastSelectedConversationKey)
         UserDefaults.standard.removeObject(forKey: GMPreferences.notificationWatermark)
+        UserDefaults.standard.removeObject(forKey: GMPreferences.inboxCompletedAt)
+        UserDefaults.standard.removeObject(forKey: GMPreferences.contactsRefreshedAt)
         GMNotifications.removeAllDelivered()
 
         do {

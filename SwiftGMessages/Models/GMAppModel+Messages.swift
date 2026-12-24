@@ -282,16 +282,36 @@ extension GMAppModel {
         var candidates = page.filter {
             $0.isFromMe && !knownIDs.contains($0.messageID) && !sentHere.contains($0.tmpID)
         }
-        let minute: Int64 = 60_000_000
-        return placeholders.filter { placeholder in
-            guard let match = candidates.firstIndex(where: {
-                $0.plainText == placeholder.plainText && $0.hasMedia == placeholder.hasMedia
-                    && $0.timestamp > placeholder.timestamp - minute
-                    && $0.timestamp < placeholder.timestamp + 5 * minute
-            }) else { return true }
-            candidates.remove(at: match)
-            return false
+        func isCopy(_ message: Conversations_Message, of placeholder: Conversations_Message) -> Bool {
+            let minute: Int64 = 60_000_000
+            return message.isFromMe
+                && message.plainText == placeholder.plainText && message.hasMedia == placeholder.hasMedia
+                && message.timestamp > placeholder.timestamp - minute
+                && message.timestamp < placeholder.timestamp + 5 * minute
         }
+        return placeholders.filter { placeholder in
+            if let match = candidates.firstIndex(where: { isCopy($0, of: placeholder) }) {
+                candidates.remove(at: match)
+                return false
+            }
+            // The phone has confirmed this one, so its real copy exists and may have come in earlier.
+            return !(placeholder.messageStatus.status == .outgoingComplete
+                && page.contains { isCopy($0, of: placeholder) })
+        }
+    }
+
+    /// Adds one message that the phone reported by itself.
+    nonisolated static func mergeReportedMessage(
+        existing: [Conversations_Message],
+        message: Conversations_Message
+    ) -> [Conversations_Message] {
+        let placeholders = existing.filter(\.isLocalPlaceholder)
+        guard message.isFromMe, !placeholders.isEmpty else {
+            return mergeMessages(existing: existing, incoming: [message])
+        }
+        let known = existing.filter { !$0.isLocalPlaceholder }
+        let waiting = removingDelivered(placeholders, known: known, page: [message])
+        return mergeMessages(existing: known + waiting, incoming: [message])
     }
 
     // MARK: - Changes from the phone
@@ -307,11 +327,11 @@ extension GMAppModel {
         }
 
         if message.conversationID == selectedConversationID {
-            messages = Self.mergeMessages(existing: messages, incoming: [message])
+            messages = Self.mergeReportedMessage(existing: messages, message: message)
             messagesDidChange()
         } else {
             await cache.updateMessagesIfCached(conversationID: message.conversationID) { messages, _ in
-                messages = Self.mergeMessages(existing: messages, incoming: [message])
+                messages = Self.mergeReportedMessage(existing: messages, message: message)
             }
         }
         if !message.tmpID.isEmpty { pendingSends[message.tmpID] = nil }

@@ -551,10 +551,13 @@ public actor GMClient {
     /// Start Gaia pairing flow (Google account authentication)
     /// Requires cookies to be set from a logged-in Google account
     /// - Parameter deviceSelectionIndex: Optional override for selecting among multiple primary devices.
+    /// - Parameter choosePhone: Asked for the ID of the phone to pair with, if the account has more than
+    ///   one and no index was given. They come with the most recently active one first.
     /// - Returns: Tuple of (emoji to display, pairing session for finishGaiaPairing)
     public func startGaiaPairing(
         deviceSelectionIndex: Int? = nil,
-        botGuard: GMBotGuardToken? = nil
+        botGuard: GMBotGuardToken? = nil,
+        choosePhone: (@Sendable ([GMPairablePhone]) async throws -> String)? = nil
     ) async throws -> (emoji: String, session: PairingSession) {
         // Verify we have cookies
         guard await authData.hasCookies else {
@@ -570,11 +573,18 @@ public actor GMClient {
 
         // Sign in to Gaia and get token
         let sigResp = try await signInGaiaGetToken(botGuard: botGuard)
-        let selectionIndex = deviceSelectionIndex ?? gaiaHackyDeviceSwitcher
+        let phones = Self.gaiaPrimaryDevices(from: sigResp)
+            .sorted { ($0.lastSeen ?? .distantPast) > ($1.lastSeen ?? .distantPast) }
+        guard !phones.isEmpty else { throw PairingError.noDevicesFound }
 
-        // Find primary device
-        guard let primaryDevice = findPrimaryDevice(from: sigResp, selectionIndex: selectionIndex) else {
-            throw PairingError.noDevicesFound
+        let primaryDevice: PrimaryDevice
+        if deviceSelectionIndex == nil, phones.count > 1, let choosePhone {
+            let chosenID = try await choosePhone(phones.map { GMPairablePhone(id: $0.regID, lastActive: $0.lastSeen) })
+            guard let chosen = phones.first(where: { $0.regID == chosenID }) else { throw PairingError.noDevicesFound }
+            primaryDevice = chosen
+        } else {
+            let index = (deviceSelectionIndex ?? gaiaHackyDeviceSwitcher) % phones.count
+            primaryDevice = phones[index < 0 ? index + phones.count : index]
         }
 
         // Store destination registration ID
@@ -810,23 +820,6 @@ public actor GMClient {
             devices.append(PrimaryDevice(regID: regID, unknownInt: item.unknownBigInt7, lastSeen: nil))
         }
         return devices
-    }
-
-    /// Find the primary device from sign-in response
-    private func findPrimaryDevice(
-        from response: Authentication_SignInGaiaResponse,
-        selectionIndex: Int
-    ) -> PrimaryDevice? {
-        let primaryDevices = Self.gaiaPrimaryDevices(from: response)
-            .sorted { ($0.lastSeen ?? .distantPast) > ($1.lastSeen ?? .distantPast) }
-
-        guard !primaryDevices.isEmpty else {
-            return nil
-        }
-
-        let count = primaryDevices.count
-        let normalizedIndex = ((selectionIndex % count) + count) % count
-        return primaryDevices[normalizedIndex]
     }
 
     /// Send a Gaia pairing message and wait for response

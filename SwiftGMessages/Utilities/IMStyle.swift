@@ -41,25 +41,6 @@ enum IMStyle {
         #endif
     }
 
-    static func initials(for title: String) -> String {
-        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "?" }
-
-        let parts = trimmed
-            .split(whereSeparator: { $0 == " " || $0 == "-" || $0 == "_" })
-            .map(String.init)
-            .filter { !$0.isEmpty }
-
-        if parts.count >= 2 {
-            let a = parts[0].prefix(1)
-            let b = parts[1].prefix(1)
-            return (a + b).uppercased()
-        }
-
-        let alnum = trimmed.filter { $0.isLetter || $0.isNumber }
-        return String(alnum.prefix(2)).uppercased()
-    }
-
     static func avatarColor(title: String, hexColor: String) -> Color {
         if let c = colorFromHex(hexColor) {
             return c
@@ -95,13 +76,18 @@ struct AvatarView: View {
     var size: CGFloat = 34
 
     var body: some View {
-        let initials = IMStyle.initials(for: title)
         ZStack {
             Circle()
                 .fill(IMStyle.avatarColor(title: title, hexColor: hexColor))
-            Text(initials)
-                .font(.system(size: max(10, size * 0.36), weight: .semibold, design: .rounded))
-                .foregroundStyle(.white)
+            if let initials = GMAppModel.initials(for: title) {
+                Text(initials)
+                    .font(.system(size: max(10, size * 0.36), weight: .semibold, design: .rounded))
+                    .foregroundStyle(.white)
+            } else {
+                Image(systemName: "person.fill")
+                    .font(.system(size: max(10, size * 0.45)))
+                    .foregroundStyle(.white)
+            }
         }
         .frame(width: size, height: size)
         .accessibilityLabel(Text(title))

@@ -46,8 +46,9 @@ Build and run the `SwiftGMessages` scheme targeting your platform of choice.
 1. On your Android phone, open Google Messages, tap your profile picture, and open **Device pairing**. Make sure you are signed in to your Google account there.
 2. Open the app on your Mac or iPad and tap **Sign in with Google**.
 3. Sign in with the same Google account. The app completes Google's security check (BotGuard) automatically.
-4. When an emoji appears, tap the matching one on your phone **promptly** (the handshake has a short timeout).
-5. Your conversations will sync automatically.
+4. If the account has more than one phone, choose one. Google only tells the app when each was last active, not its name.
+5. When an emoji appears, tap the matching one on your phone **promptly** (the handshake has a short timeout).
+6. Your conversations will sync automatically.
 
 > QR pairing is kept only as a legacy fallback and no longer works for most accounts.
 

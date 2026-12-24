@@ -20,6 +20,7 @@ extension GMBackendComplianceTests {
             let client = MockClient(isLoggedIn: true)
             for key in [
                 GMAppModel.lastSelectedConversationKey, GMPreferences.notificationWatermark,
+                GMPreferences.inboxCompletedAt, GMPreferences.contactsRefreshedAt,
                 GMPreferences.backgroundSyncHistory, GMPreferences.backgroundRefreshEnabled,
                 GMPreferences.notificationsWhenActive, GMPreferences.sendReadReceipts,
                 GMPreferences.pushConfigurationJSON,
@@ -231,6 +232,66 @@ extension GMBackendComplianceTests {
         gate.open()
         await open.value
         #expect(setup.model.messages.map(\.messageID) == ["1", "2"])
+    }
+
+    @Test
+    func sentMessageIsShownOnceEvenWithoutItsTemporaryID() {
+        let status = Conversations_MessageStatusType.outgoingComplete
+        let waiting = makeMessage("tmp_1", in: "a", at: 100, text: "ok", status: .outgoingSending, tmpID: "tmp_1")
+        let sent = makeMessage("tmp_1", in: "a", at: 100, text: "ok", status: status, tmpID: "tmp_1")
+        let real = makeMessage("7", in: "a", at: 101, text: "ok", status: status)
+        let other = makeMessage("8", in: "a", at: 102, text: "ok", status: .incomingComplete)
+
+        for placeholder in [waiting, sent] {
+            let merged = GMAppModel.mergeReportedMessage(existing: [placeholder], message: real)
+            #expect(merged.map(\.messageID) == ["7"])
+            #expect(GMAppModel.mergeReportedMessage(existing: [placeholder], message: other).count == 2)
+        }
+        // A second one with the same text is still on its way, and mustn't disappear.
+        let second = makeMessage("tmp_2", in: "a", at: 103, text: "ok", status: .outgoingSending, tmpID: "tmp_2")
+        #expect(GMAppModel.mergeReportedMessage(existing: [real, second], message: real).count == 2)
+        #expect(GMAppModel.mergeNewestPage(
+            existing: [real, second], cursor: nil, page: [real], pageCursor: nil
+        ).messages.count == 2)
+        // A double that an earlier version saved goes away with the next refresh.
+        #expect(GMAppModel.mergeNewestPage(
+            existing: [sent, real], cursor: nil, page: [real], pageCursor: nil
+        ).messages.map(\.messageID) == ["7"])
+    }
+
+    @Test
+    func noticesAreNotMessagesFromMe() {
+        var notice = makeMessage("1", in: "a", at: 1, status: .tombstoneOneOnOneSmsCreated)
+        notice.senderParticipant.isMe = true
+        #expect(notice.messageStatus.status.isNotice)
+        #expect(!notice.isFromMe)
+        #expect(!Conversations_MessageStatusType.outgoingComplete.isNotice)
+        #expect(!Conversations_MessageStatusType.messageDeleted.isNotice)
+    }
+
+    @Test
+    func contactsThatStartWithTheTextComeFirst() {
+        let contacts = ["Alex Schomer", "Sam Holt", "Hope Diaz", "Zoë Hart"].map { name in
+            var contact = Conversations_Contact()
+            contact.name = name
+            contact.number.number = "+12025550123"
+            return contact
+        }
+        func names(_ query: String) -> [String] {
+            GMAppModel.contacts(matching: query, in: contacts, limit: 20).map(\.name)
+        }
+        #expect(names("ho") == ["Hope Diaz", "Sam Holt", "Alex Schomer"])
+        #expect(names("zoe") == ["Zoë Hart"])
+        #expect(names("5550").count == 4)
+        #expect(names("x9").isEmpty)
+    }
+
+    @Test
+    func initialsSkipNumbersAndPunctuation() {
+        #expect(GMAppModel.initials(for: "Maya (Work) Chen") == "MC")
+        #expect(GMAppModel.initials(for: "Mom") == "M")
+        #expect(GMAppModel.initials(for: "(202) 555-0123") == nil)
+        #expect(GMAppModel.initials(for: "") == nil)
     }
 
     @Test
@@ -597,6 +658,91 @@ extension GMBackendComplianceTests {
         #expect(await setup.model.performBackgroundRefresh(trigger: .refresh))
         #expect(setup.client.connectBackgroundCalls == 0)
         UserDefaults.standard.removeObject(forKey: GMPreferences.backgroundRefreshEnabled)
+    }
+
+    // MARK: - Fetching the whole list
+
+    /// A phone with this many conversations, "c0" being the newest. Pages have 25.
+    private func servePages(_ client: MockClient, count: Int, newestAt: Int64 = 1000, asked: @escaping (Int) -> Void) {
+        let all = (0..<count).map { makeConversation("c\($0)", at: newestAt - Int64($0)) }
+        client.onList = { _, cursor in
+            let start = cursor.flatMap { Int($0.lastItemID) } ?? 0
+            asked(start)
+            let end = min(start + 25, all.count)
+            return makePage(Array(all[start..<end]), cursor: end < all.count ? String(end) : nil)
+        }
+    }
+
+    @Test
+    func olderConversationsAreFetchedOnceADay() async throws {
+        let setup = try Setup()
+        var asked: [Int] = []
+        servePages(setup.client, count: 60) { asked.append($0) }
+        await setup.model.start()
+        #expect(setup.model.conversations.count == 25)
+        await waitUntil { setup.model.folderCompletedAt[.inbox] != nil }
+        #expect(asked == [0, 25, 50])
+        #expect(setup.model.conversations.count == 60)
+        #expect(UserDefaults.standard.object(forKey: GMPreferences.inboxCompletedAt) != nil)
+
+        asked = []
+        await setup.model.refreshConversations()
+        #expect(asked == [0])
+        #expect(setup.model.loadMoreConversationsTask == nil)
+
+        setup.model.folderCompletedAt[.inbox] = Date(timeIntervalSinceNow: -25 * 3600)
+        await setup.model.refreshConversations()
+        #expect(setup.model.loadMoreConversationsTask != nil)
+    }
+
+    @Test
+    func aGapInTheListIsFilled() async throws {
+        let setup = try Setup()
+        servePages(setup.client, count: 60) { _ in }
+        await setup.model.start()
+        await waitUntil { setup.model.folderCompletedAt[.inbox] != nil }
+
+        // Every conversation has had a new message, and the oldest ones are gone.
+        servePages(setup.client, count: 40, newestAt: 5000) { _ in }
+        await setup.model.refreshConversations()
+        #expect(setup.model.folderCompletedAt[.inbox] == nil)
+        #expect(UserDefaults.standard.object(forKey: GMPreferences.inboxCompletedAt) == nil)
+        await waitUntil { setup.model.folderCompletedAt[.inbox] != nil }
+        #expect(setup.model.conversations.count == 40)
+        let oldNewest = makeConversation("x", at: 1000).lastMessageTimestamp
+        #expect(setup.model.conversations.allSatisfy { $0.lastMessageTimestamp > oldNewest })
+    }
+
+    // MARK: - Choosing a phone
+
+    @Test
+    func pairingAsksWhichPhoneIfThereAreSeveral() async throws {
+        let client = MockClient(isLoggedIn: false)
+        client.googlePairingPhones = [
+            GMPairablePhone(id: "new", lastActive: Date()), GMPairablePhone(id: "old", lastActive: nil),
+        ]
+        let store = try makeTempStore()
+        defer { try? FileManager.default.removeItem(at: store.directory) }
+        let model = GMAppModel(store: store, clientFactory: MockClientFactory(loadedClient: client))
+        let credentials = GooglePairingCredentials(cookies: ["SID": "x"], botGuard: nil)
+
+        model.startGooglePairing(credentials: credentials)
+        await waitUntil { !model.pairingPhones.isEmpty }
+        #expect(model.pairingPhones.map(\.id) == ["new", "old"])
+        #expect(model.pairingEmoji == nil)
+        await model.cancelPairing()
+        await waitUntil { model.pairingPhones.isEmpty }
+        #expect(client.googlePairingChosenPhoneID == nil)
+        #expect(model.errorMessage == nil)
+        #expect(model.screen == .needsPairing)
+
+        model.startGooglePairing(credentials: credentials)
+        await waitUntil { !model.pairingPhones.isEmpty }
+        model.choosePairingPhone("old")
+        await waitUntil { model.pairingEmoji != nil }
+        #expect(client.googlePairingChosenPhoneID == "old")
+        #expect(model.pairingPhones.isEmpty)
+        await model.cancelPairing()
     }
 
     // MARK: - Log

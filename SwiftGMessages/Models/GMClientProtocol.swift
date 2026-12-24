@@ -17,7 +17,12 @@ nonisolated protocol GMClientProtocol: AnyObject, Sendable {
 
     func startLogin() async throws -> String
     /// Starts Google account pairing and returns the emoji to tap on the phone.
-    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String
+    /// `choosePhone` gets the phones on the account if there is more than one, and returns the ID of one.
+    func startGooglePairing(
+        cookies: [String: String],
+        botGuard: GMBotGuardToken?,
+        choosePhone: @escaping @MainActor @Sendable ([GMPairablePhone]) async throws -> String
+    ) async throws -> String
     /// Waits for the emoji to be tapped on the phone.
     func finishGooglePairing() async throws
     func cancelGooglePairing() async
@@ -97,11 +102,15 @@ actor GMLiveClient: GMClientProtocol {
         try await client.startLogin()
     }
 
-    func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String {
+    func startGooglePairing(
+        cookies: [String: String],
+        botGuard: GMBotGuardToken?,
+        choosePhone: @escaping @MainActor @Sendable ([GMPairablePhone]) async throws -> String
+    ) async throws -> String {
         await client.authData.setCookies(cookies)
         _ = try await GMPairingStepError.run(.config) { try await client.fetchConfig() }
         let (emoji, session) = try await GMPairingStepError.run(.start) {
-            try await client.startGaiaPairing(botGuard: botGuard)
+            try await client.startGaiaPairing(botGuard: botGuard) { try await choosePhone($0) }
         }
         googlePairingSession = session
         return emoji

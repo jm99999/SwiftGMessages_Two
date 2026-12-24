@@ -30,6 +30,11 @@ nonisolated extension Conversations_MessageStatusType {
     var isIncoming: Bool { (100..<200).contains(rawValue) && self != .incomingDeleted }
 }
 
+nonisolated extension Conversations_MessageStatusType {
+    /// A line the phone adds to a conversation, such as "Texting with..." or someone joining a group.
+    var isNotice: Bool { (200..<300).contains(rawValue) }
+}
+
 nonisolated extension Conversations_Message {
     /// Shown on this device before the phone has confirmed it exists.
     var isLocalPlaceholder: Bool { messageID.hasPrefix("tmp_") }
@@ -38,7 +43,7 @@ nonisolated extension Conversations_Message {
     var isFromMe: Bool {
         switch messageStatus.status.rawValue {
         case 1..<100: true
-        case 100..<200: false
+        case 100..<300: false
         default: hasSenderParticipant && senderParticipant.isMe
         }
     }

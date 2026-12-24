@@ -99,9 +99,20 @@ final class MockClient: GMClientProtocol {
     private(set) var googlePairingCancelled = false
     var googlePairingError: Error?
 
-    @MainActor func startGooglePairing(cookies: [String: String], botGuard: GMBotGuardToken?) async throws -> String {
+    /// The phones on the Google account. The model is only asked if there's more than one.
+    var googlePairingPhones: [GMPairablePhone] = []
+    private(set) var googlePairingChosenPhoneID: String?
+
+    @MainActor func startGooglePairing(
+        cookies: [String: String],
+        botGuard: GMBotGuardToken?,
+        choosePhone: @escaping @MainActor @Sendable ([GMPairablePhone]) async throws -> String
+    ) async throws -> String {
         googlePairingCookies = cookies
         googlePairingBotGuard = botGuard
+        if googlePairingPhones.count > 1 {
+            googlePairingChosenPhoneID = try await choosePhone(googlePairingPhones)
+        }
         return "🦊"
     }
 

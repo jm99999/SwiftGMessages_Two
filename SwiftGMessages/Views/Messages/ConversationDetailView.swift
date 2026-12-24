@@ -229,7 +229,7 @@ private struct ConversationThreadView: View {
                     let messages = model.messages
                     let headers = Self.dateHeaders(for: messages)
                     let isGroupChat = conversation?.isGroupChat ?? false
-                    let lastOutgoingID = messages.last(where: { $0.hasSenderParticipant && $0.senderParticipant.isMe })?.messageID
+                    let lastOutgoingID = messages.last(where: { $0.isFromMe })?.messageID
                     ForEach(messages, id: \.messageID) { msg in
                         VStack(spacing: messageSpacing) {
                             if let header = headers[msg.messageID] {
@@ -239,12 +239,22 @@ private struct ConversationThreadView: View {
                                     .padding(.top, 12)
                                     .padding(.bottom, 4)
                             }
-                            MessageBubbleRow(
-                                model: model,
-                                message: msg,
-                                isGroupChat: isGroupChat,
-                                isLastOutgoing: msg.messageID == lastOutgoingID
-                            )
+                            if msg.messageStatus.status.isNotice {
+                                if let text = msg.plainText {
+                                    Text(text)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .multilineTextAlignment(.center)
+                                        .padding(.vertical, 4)
+                                }
+                            } else {
+                                MessageBubbleRow(
+                                    model: model,
+                                    message: msg,
+                                    isGroupChat: isGroupChat,
+                                    isLastOutgoing: msg.messageID == lastOutgoingID
+                                )
+                            }
                         }
                         .id(msg.messageID)
                     }
@@ -276,7 +286,7 @@ private struct ConversationThreadView: View {
             .onChange(of: model.messages.last?.messageID) { _, _ in
                 // Follow new messages only when already reading the newest ones, or after sending.
                 let last = model.messages.last
-                let sentByMe = last.map { $0.hasSenderParticipant && $0.senderParticipant.isMe } ?? false
+                let sentByMe = last?.isFromMe ?? false
                 guard isNearBottom || sentByMe else { return }
                 withAnimation(.easeOut(duration: 0.2)) {
                     proxy.scrollTo(bottomAnchorID, anchor: .bottom)

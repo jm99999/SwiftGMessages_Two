@@ -20,6 +20,7 @@ Local changes:
   refused too (`GMClientError.loginRejected`).
 - A message is never sent twice: sending is only retried if the request can't have left the device.
 - `connectBackground` can make requests while it's connected, and finding nothing new isn't an error.
+- `startGaiaPairing` can ask which phone to pair with, if the account has more than one.
 - Contacts are fetched page by page, muting uses the phone's mute actions, reactions carry the SIM,
   and more attachment types get the right file extension.
 - `Tests/LibGMTests/ConnectionTests.swift` covers the connection with a scripted server.

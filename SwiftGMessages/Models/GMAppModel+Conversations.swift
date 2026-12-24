@@ -57,8 +57,10 @@ extension GMAppModel {
         guard let client else { return }
         let folder = conversationFolder
         let page: Client_ListConversationsResponse
+        let start = Date()
         do {
-            page = try await client.listConversationsPage(count: 75, folder: folder.requestFolder, cursor: nil)
+            // The phone takes a while for a long page, and only the newest ones will have changed.
+            page = try await client.listConversationsPage(count: 25, folder: folder.requestFolder, cursor: nil)
         } catch {
             guard conversationsRefresh?.id == refreshID, await !handleSessionError(error) else { return }
             // The saved list is still showing, and the next refresh will probably work.
@@ -70,24 +72,38 @@ extension GMAppModel {
 
         if connectionStatusText == "Couldn't refresh messages" { connectionStatusText = Self.connectedText }
         applyNewestConversations(page, folder: folder)
-        GMLog.info(.network, "Refreshed conversations folder=\(folder.rawValue) page=\(page.conversations.count) more=\(page.hasCursor)")
+        GMLog.info(.network, "Refreshed conversations folder=\(folder.rawValue) page=\(page.conversations.count) more=\(page.hasCursor) seconds=\(String(format: "%.1f", Date().timeIntervalSince(start)))")
 
-        // Older conversations hardly change, so get them once and in the background.
-        if page.hasCursor, !completeFolders.contains(folder), loadMoreConversationsTask == nil {
+        // Older conversations hardly change, so get them once a day and in the background.
+        if page.hasCursor, !isFolderComplete(folder), loadMoreConversationsTask == nil {
             loadMoreConversationsTask = Task(priority: .utility) { [weak self] in
                 // Let the messages, contacts and live connection go first.
                 try? await Task.sleep(nanoseconds: 2_500_000_000)
                 guard !Task.isCancelled else { return }
-                await self?.loadRemainingConversations(after: page.cursor, folder: folder)
+                await self?.loadRemainingConversations(after: page, folder: folder)
                 if !Task.isCancelled { self?.loadMoreConversationsTask = nil }
             }
         } else if !page.hasCursor {
-            completeFolders.insert(folder)
+            setFolderCompleted(folder, at: Date())
         }
+    }
+
+    private func isFolderComplete(_ folder: ConversationFolder) -> Bool {
+        folderCompletedAt[folder].map { abs($0.timeIntervalSinceNow) < 24 * 3600 } ?? false
+    }
+
+    private func setFolderCompleted(_ folder: ConversationFolder, at date: Date?) {
+        folderCompletedAt[folder] = date
+        // The other folders aren't saved, so they are fetched again anyway.
+        if folder == .inbox { UserDefaults.standard.set(date, forKey: GMPreferences.inboxCompletedAt) }
     }
 
     func applyNewestConversations(_ page: Client_ListConversationsResponse, folder: ConversationFolder) {
         guard folder == conversationFolder else { return }
+        if page.hasCursor, !Self.reachesKnown(page.conversations, in: conversations) {
+            // So much has changed that there may be others between this page and what is saved.
+            setFolderCompleted(folder, at: nil)
+        }
         conversations = Self.mergeNewestPage(
             existing: conversations,
             page: page.conversations,
@@ -101,10 +117,13 @@ extension GMAppModel {
         }
     }
 
-    private func loadRemainingConversations(after start: Client_Cursor, folder: ConversationFolder) async {
+    private func loadRemainingConversations(after newest: Client_ListConversationsResponse, folder: ConversationFolder) async {
         guard let client else { return }
-        var cursor = start
-        for _ in 0..<30 {
+        var cursor = newest.cursor
+        let before = Dictionary(conversations.map { ($0.conversationID, $0.lastMessageTimestamp) }) { first, _ in first }
+        var found = Set(newest.conversations.map(\.conversationID))
+        var reachedEnd = false
+        for _ in 0..<60 {
             let page: Client_ListConversationsResponse
             do {
                 page = try await client.listConversationsPage(count: 75, folder: folder.requestFolder, cursor: cursor)
@@ -115,10 +134,21 @@ extension GMAppModel {
             guard !Task.isCancelled, conversationFolder == folder, self.client === client else { return }
             conversations = Self.mergeConversations(existing: conversations, incoming: page.conversations)
             saveConversations()
-            guard page.hasCursor, !page.conversations.isEmpty else { break }
+            found.formUnion(page.conversations.map(\.conversationID))
+            guard page.hasCursor, !page.conversations.isEmpty else {
+                reachedEnd = true
+                break
+            }
             cursor = page.cursor
         }
-        completeFolders.insert(folder)
+        guard reachedEnd else { return }
+        // Drop the ones that were archived or deleted on the phone, unless something just happened there.
+        conversations.removeAll {
+            !found.contains($0.conversationID) && $0.conversationID != selectedConversationID
+                && before[$0.conversationID] == $0.lastMessageTimestamp
+        }
+        saveConversations()
+        setFolderCompleted(folder, at: Date())
         GMLog.info(.network, "Background conversation backfill done total=\(conversations.count)")
     }
 
@@ -157,6 +187,53 @@ extension GMAppModel {
             byID[conversation.conversationID] = conversation
         }
         return sorted(Array(byID.values))
+    }
+
+    /// The first letters of the first and last word, or nil for something without a name, such as a
+    /// phone number.
+    nonisolated static func initials(for title: String) -> String? {
+        let words = title.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" && $0 != "’" })
+            .filter { $0.first?.isLetter == true }
+        guard let first = words.first?.prefix(1) else { return nil }
+        guard words.count > 1, let last = words.last?.prefix(1) else { return first.uppercased() }
+        return (first + last).uppercased()
+    }
+
+    /// Contacts whose name or number contains the text. Names that start with it come first, then
+    /// names with a word that does.
+    nonisolated static func contacts(
+        matching query: String,
+        in contacts: [Conversations_Contact],
+        limit: Int
+    ) -> [Conversations_Contact] {
+        let options: String.CompareOptions = [.caseInsensitive, .diacriticInsensitive]
+        var ranked: [[Conversations_Contact]] = [[], [], []]
+        for contact in contacts {
+            if contact.name.range(of: query, options: options.union(.anchored)) != nil {
+                ranked[0].append(contact)
+            } else if contact.name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                .contains(where: { $0.range(of: query, options: options.union(.anchored)) != nil })
+            {
+                ranked[1].append(contact)
+            } else if contact.name.range(of: query, options: options) != nil
+                || contact.number.number.contains(query) || contact.number.formattedNumber.contains(query)
+            {
+                ranked[2].append(contact)
+            }
+        }
+        return Array(ranked.joined().prefix(limit))
+    }
+
+    /// Whether the oldest conversation in a page is already known as it is. Then nothing older has had a
+    /// new message, because the phone sorts by the last one (after the pinned ones).
+    nonisolated static func reachesKnown(
+        _ page: [Conversations_Conversation],
+        in known: [Conversations_Conversation]
+    ) -> Bool {
+        guard let last = page.last, !last.pinned else { return false }
+        return known.contains {
+            $0.conversationID == last.conversationID && $0.lastMessageTimestamp == last.lastMessageTimestamp
+        }
     }
 
     /// Adds the newest page of a folder to the list, and drops conversations that should have been in
@@ -282,6 +359,7 @@ extension GMAppModel {
             }
             if let top { topContacts = top }
             contactsRefreshedAt = Date()
+            UserDefaults.standard.set(contactsRefreshedAt, forKey: GMPreferences.contactsRefreshedAt)
             contactsStatusText = "\(contacts.count) contacts"
             await cache.saveContacts(contacts, top: topContacts)
             GMLog.info(.network, "Refreshed contacts count=\(contacts.count) top=\(topContacts.count)")

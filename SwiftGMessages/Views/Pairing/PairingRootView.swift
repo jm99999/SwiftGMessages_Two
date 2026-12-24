@@ -1,3 +1,4 @@
+import LibGM
 import SwiftUI
 
 #if os(macOS)
@@ -43,6 +44,32 @@ struct PairingRootView: View {
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.center)
                                 .frame(maxWidth: 460)
+                            cancelButton
+                        }
+                    } else if !model.pairingPhones.isEmpty {
+                        VStack(spacing: 14) {
+                            Text("Which phone?")
+                                .font(.headline)
+                            Text("There's more than one phone on this Google account. Google only says when each was last active. The emoji will appear on the phone you choose, so if it's the wrong one, cancel and pick another.")
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 460)
+
+                            ForEach(Array(model.pairingPhones.enumerated()), id: \.element.id) { index, phone in
+                                Button {
+                                    model.choosePairingPhone(phone.id)
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        Label("Phone \(index + 1)", systemImage: "smartphone")
+                                        Text(Self.activityText(phone.lastActive))
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .frame(minWidth: 240)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.large)
+                            }
                             cancelButton
                         }
                     } else if let url = model.pairingQRCodeURL, !url.isEmpty {
@@ -153,6 +180,11 @@ struct PairingRootView: View {
                 model.startGooglePairing(credentials: credentials)
             }
         }
+    }
+
+    private static func activityText(_ date: Date?) -> String {
+        guard let date else { return "Last active: unknown" }
+        return "Active \(date.formatted(.relative(presentation: .named)))"
     }
 
     private var cancelButton: some View {

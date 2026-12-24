@@ -35,11 +35,7 @@ struct NewConversationSheet: View {
         if query.isEmpty {
             source = model.topContacts
         } else {
-            source = model.contacts.filter { contact in
-                contact.name.localizedCaseInsensitiveContains(query) ||
-                contact.number.number.localizedCaseInsensitiveContains(query) ||
-                contact.number.formattedNumber.localizedCaseInsensitiveContains(query)
-            }
+            source = GMAppModel.contacts(matching: query, in: model.contacts, limit: 20)
         }
         return source.prefix(20).map(ContactSuggestion.init)
     }
