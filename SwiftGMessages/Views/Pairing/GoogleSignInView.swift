@@ -169,12 +169,24 @@ private struct GoogleSignInWebView {
                 var botGuard: GMBotGuardToken?
                 var note: String?
                 do {
-                    let result = try await webView.callAsyncJavaScript(
-                        GoogleBotGuard.callableScript,
+                    // 1. Read /web/config in the page (same-origin).
+                    let configResult = try await webView.callAsyncJavaScript(
+                        GoogleBotGuard.configScript,
                         arguments: [:],
                         contentWorld: .page
                     )
-                    botGuard = try GoogleBotGuard.parse(result)
+                    let requestKey = try GoogleBotGuard.requestKey(from: configResult)
+
+                    // 2. Call Google's WAA endpoint natively (WebKit blocks it cross-site).
+                    let waa = try await GoogleBotGuard.waaCreate(requestKey: requestKey)
+
+                    // 3. Run Google's interpreter in the page and mint the token.
+                    let mintResult = try await webView.callAsyncJavaScript(
+                        GoogleBotGuard.mintScript,
+                        arguments: ["waa": waa],
+                        contentWorld: .page
+                    )
+                    botGuard = try GoogleBotGuard.token(from: mintResult)
                     GMLog.info(.app, "BotGuard token obtained")
                 } catch {
                     // Pairing can still be attempted without it; it will fail with a clear report.
