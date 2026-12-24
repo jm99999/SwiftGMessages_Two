@@ -32,7 +32,7 @@ jobs:
             -test-timeouts-enabled YES -default-test-execution-time-allowance 60 \
             -skipMacroValidation -skipPackagePluginValidation \
             CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= \
-            2>&1 | grep -E "error:|✘|✔|Test run|TEST|failed|Issue"
+            2>&1 | grep --line-buffered -E "error:|✘|✔|Test run|TEST|failed|Issue"
 
   build:
     # Either runner produces the same arm64 iPad app; two are used because
