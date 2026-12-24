@@ -351,6 +351,7 @@ final class GMAppModel: ObservableObject {
     private var refreshConversationsTask: Task<Void, Never>?
     private var loadMoreConversationsTask: Task<Void, Never>?
     private var foregroundRefreshTask: Task<Void, Never>?
+    private var isRefreshingConversations = false
     private var debugLogServer: GMDebugLogServer?
     private static let debugServerPort: UInt16 = 8699
     @Published private(set) var debugServerURL: String?
@@ -413,6 +414,12 @@ final class GMAppModel: ObservableObject {
 
         // Load cached data first so the UI can render instantly while networking happens.
         if store.exists {
+            if let cachedContacts = await cache.loadContacts() {
+                contacts = cachedContacts.contacts
+                topContacts = cachedContacts.top
+                if !contacts.isEmpty { contactsStatusText = "\(contacts.count) contacts" }
+                GMLog.info(.cache, "Loaded contacts cache count=\(contacts.count)")
+            }
             if let cachedConvs = await cache.loadConversations() {
                 conversations = cachedConvs.sorted(by: { $0.lastMessageTimestamp > $1.lastMessageTimestamp })
                 if let first = conversations.first {
@@ -833,7 +840,7 @@ final class GMAppModel: ObservableObject {
 
     func refreshContacts() async {
         guard let client else { return }
-        contactsStatusText = "Loading contacts..."
+        if contacts.isEmpty { contactsStatusText = "Loading contacts..." }
         do {
             async let allContacts = client.listContacts()
             async let frequentContacts = client.listTopContacts()
@@ -844,6 +851,7 @@ final class GMAppModel: ObservableObject {
                 return lhs.localizedCaseInsensitiveCompare(rhs) == .orderedAscending
             }
             topContacts = loadedTopContacts
+            await cache.saveContacts(contacts, top: topContacts)
             contactsStatusText = "\(contacts.count) contacts"
             GMLog.info(.network, "Refreshed contacts count=\(contacts.count) top=\(topContacts.count)")
         } catch {
@@ -860,6 +868,14 @@ final class GMAppModel: ObservableObject {
 
     func refreshConversations() async {
         guard let client else { return }
+        // Coalesce overlapping refreshes (foreground + reconnect can both trigger one); they'd
+        // just queue behind each other on the phone relay.
+        guard !isRefreshingConversations else {
+            GMLog.debug(.network, "Skipping overlapping conversation refresh")
+            return
+        }
+        isRefreshingConversations = true
+        defer { isRefreshingConversations = false }
         GMLog.debug(.network, "Refreshing conversations (network)")
         let folder = conversationFolder.requestFolder
         do {
@@ -893,7 +909,10 @@ final class GMAppModel: ObservableObject {
             loadMoreConversationsTask?.cancel()
             if firstPage.hasCursor {
                 let startCursor = firstPage.cursor
-                loadMoreConversationsTask = Task { [weak self] in
+                loadMoreConversationsTask = Task(priority: .utility) { [weak self] in
+                    // Let the critical path (messages, contacts, live connect) go first.
+                    try? await Task.sleep(nanoseconds: 2_500_000_000)
+                    guard !Task.isCancelled else { return }
                     await self?.loadRemainingConversations(after: startCursor, folder: folder)
                 }
             }
@@ -1768,7 +1787,8 @@ final class GMAppModel: ObservableObject {
         GMLog.info(.app, "Connected")
 
         await refreshConversations()
-        await refreshContacts()
+        // Contacts come from cache instantly; refresh them off the critical path.
+        Task { [weak self] in await self?.refreshContacts() }
         schedulePushRegistration(reason: "startup", force: false, debounceSeconds: 0.2)
         restartBackgroundSyncSchedulerIfNeeded()
     }

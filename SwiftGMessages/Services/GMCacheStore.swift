@@ -13,6 +13,8 @@ actor GMCacheStore {
     private let mediaDirURL: URL
     private let linksDirURL: URL
     private let conversationsFileURL: URL
+    private let contactsFileURL: URL
+    private let topContactsFileURL: URL
 
     private var memoryConversations: [Conversations_Conversation]?
     private var memoryMessages: [String: Client_ListMessagesResponse] = [:]
@@ -28,6 +30,8 @@ actor GMCacheStore {
         self.mediaDirURL = rootURL.appendingPathComponent("media", isDirectory: true)
         self.linksDirURL = rootURL.appendingPathComponent("links", isDirectory: true)
         self.conversationsFileURL = rootURL.appendingPathComponent("conversations.pb")
+        self.contactsFileURL = rootURL.appendingPathComponent("contacts.pb")
+        self.topContactsFileURL = rootURL.appendingPathComponent("top_contacts.pb")
     }
 
     // MARK: - Conversations
@@ -48,6 +52,30 @@ actor GMCacheStore {
         } catch {
             // Corrupt cache; ignore.
             return nil
+        }
+    }
+
+    func loadContacts() -> (contacts: [Conversations_Contact], top: [Conversations_Contact])? {
+        guard let data = try? Data(contentsOf: contactsFileURL),
+              let resp = try? Client_ListContactsResponse(serializedBytes: data) else {
+            return nil
+        }
+        let top = (try? Data(contentsOf: topContactsFileURL))
+            .flatMap { try? Client_ListTopContactsResponse(serializedBytes: $0) }?.contacts ?? []
+        return (resp.contacts, top)
+    }
+
+    func saveContacts(_ contacts: [Conversations_Contact], top: [Conversations_Contact]) {
+        do {
+            try ensureDirectories()
+            var resp = Client_ListContactsResponse()
+            resp.contacts = contacts
+            try resp.serializedData().write(to: contactsFileURL, options: .atomic)
+            var topResp = Client_ListTopContactsResponse()
+            topResp.contacts = top
+            try topResp.serializedData().write(to: topContactsFileURL, options: .atomic)
+        } catch {
+            // Best-effort cache.
         }
     }
 
