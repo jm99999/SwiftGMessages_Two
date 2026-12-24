@@ -11,6 +11,19 @@ A native app for reading and sending your Android phone's texts (SMS, MMS and RC
 
 This is an unofficial project, not affiliated with or endorsed by Google.
 
+<p align="center">
+  <img src="docs/images/conversation.png" width="820" alt="Conversation list beside an open conversation">
+</p>
+<p align="center">
+  <img src="docs/images/compact-list.png" width="265" alt="Conversation list in a narrow window">
+  <img src="docs/images/compact-chat.png" width="265" alt="Conversation in a narrow window">
+  <img src="docs/images/settings.png" width="265" alt="Background refresh and log settings">
+</p>
+<p align="center">
+  <img src="docs/images/new-message.png" width="820" alt="Starting a message by searching the phone's contacts">
+</p>
+<p align="center"><sub>Illustrations of the app with made-up people and messages. The real screens may differ slightly.</sub></p>
+
 ## Features
 
 - **Phone Pairing** - Sign in with your Google account and confirm an emoji on your phone (Google account pairing; QR pairing has been retired by Google)
