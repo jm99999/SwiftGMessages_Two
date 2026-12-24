@@ -59,6 +59,19 @@ nonisolated enum GoogleBotGuard {
         request.setValue("application/json+protobuf", forHTTPHeaderField: "Content-Type")
         request.setValue(waaAPIKey, forHTTPHeaderField: "X-Goog-Api-Key")
         request.setValue("grpc-web-javascript/0.1", forHTTPHeaderField: "X-User-Agent")
+        // Present the same browser identity and origin a page fetch would, so Google issues a
+        // challenge bound to messages.google.com (the browser adds Origin automatically; URLSession
+        // does not). Everything in this pairing session presents as Chrome on Android.
+        request.setValue("https://messages.google.com", forHTTPHeaderField: "Origin")
+        request.setValue("https://messages.google.com/", forHTTPHeaderField: "Referer")
+        request.setValue(GMConstants.userAgent, forHTTPHeaderField: "User-Agent")
+        request.setValue(GMConstants.secCHUA, forHTTPHeaderField: "sec-ch-ua")
+        request.setValue(GMConstants.secCHUAMobile, forHTTPHeaderField: "sec-ch-ua-mobile")
+        request.setValue("\"\(GMConstants.secCHUAPlatform)\"", forHTTPHeaderField: "sec-ch-ua-platform")
+        request.setValue("cross-site", forHTTPHeaderField: "Sec-Fetch-Site")
+        request.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+        request.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+        request.setValue("en-US,en;q=0.9", forHTTPHeaderField: "Accept-Language")
         request.httpBody = try JSONSerialization.data(withJSONObject: [requestKey])
 
         let (data, response) = try await URLSession.shared.data(for: request)
