@@ -151,6 +151,9 @@ private struct GoogleSignInWebView {
         private func beginAttestation(in webView: WKWebView) {
             phase = .attesting
             parent.statusText = "Completing Google's security check..."
+            // Mint the token under the same browser identity the pairing request will carry
+            // (Chrome on Android), so Google doesn't reject a mismatch. Sign-in used the default UA.
+            webView.customUserAgent = GMConstants.userAgent
             // Don't let a stuck page block pairing forever; proceed without a token if it hangs.
             watchdog = Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 35_000_000_000)
