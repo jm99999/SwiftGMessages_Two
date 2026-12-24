@@ -238,6 +238,11 @@ struct GMBackendComplianceTests {
 
         await model.start()
 
+        // Contacts now refresh off the critical path, so wait for the background load.
+        for _ in 0..<200 where model.contacts.isEmpty {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+
         #expect(model.contacts.map(\.name) == ["Alice", "Bob"])
         #expect(model.topContacts.map(\.name) == ["Alice"])
         #expect(model.contactsStatusText == "2 contacts")
