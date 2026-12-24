@@ -81,7 +81,7 @@ final class LibGMTests: XCTestCase {
         request.inner = inner
 
         // Round-trips through binary and pblite with the token at field 39.
-        let binary = try request.serializedBytes()
+        let binary: [UInt8] = try request.serializedBytes()
         let fromBinary = try Authentication_SignInGaiaRequest(serializedBytes: binary)
         XCTAssertEqual(fromBinary.inner.botGuardToken.snapshot, "snapshot-value")
         XCTAssertEqual(fromBinary.inner.botGuardToken.salt, Data("SALT".utf8))
