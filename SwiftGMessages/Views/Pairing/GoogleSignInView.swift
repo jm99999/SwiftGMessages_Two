@@ -106,8 +106,10 @@ private struct GoogleSignInWebView {
     private static let signInURL = URL(
         string: "https://accounts.google.com/AccountChooser?continue=https://messages.google.com/web/config"
     )!
-    // A messages.google.com page so Google's BotGuard script runs on the right origin.
-    static let attestationURL = URL(string: "https://messages.google.com/web/authentication")!
+    // The config endpoint returns plain JSON, which the BotGuard script reads from the page body
+    // directly instead of fetching it (a fetch gets cancelled by the signed-in web app's own
+    // navigation). It's also where Google redirects right after sign-in.
+    static let attestationURL = URL(string: "https://messages.google.com/web/config")!
 
     func makeCoordinator() -> Coordinator { Coordinator(parent: self) }
 
@@ -218,6 +220,7 @@ private struct GoogleSignInWebView {
                 parent.isLoading = false
                 checkCookies(in: webView)
             } else if phase == .attesting, webView.url?.host() == "messages.google.com" {
+                // Give the JSON document a moment to settle, then run Google's BotGuard script.
                 runAttestation(in: webView)
             }
         }
